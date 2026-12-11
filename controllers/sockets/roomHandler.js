@@ -13,6 +13,10 @@ const {
   clearBlitzTimers,
   getPlayerBlitzState,
 } = require("../../services/blitzEngine");
+const {
+  clearTimeTrialTimers,
+  getPlayerTimeTrialState,
+} = require("../../services/timeTrialEngine");
 const { handleBlitzPlayerDisconnect } = require("./blitzHandler");
 
 // Excludes visually ambiguous characters (0/O, 1/I/L) for easier code sharing
@@ -475,6 +479,10 @@ function registerRoomHandlers({
         room.mode === "blitz" && room.blitzState
           ? getPlayerBlitzState(room, existingPlayer.playerId)
           : null;
+      const timeTrialState =
+        room.mode === "time-trial" && room.timeTrialState
+          ? getPlayerTimeTrialState(room, existingPlayer.playerId)
+          : null;
 
       if (wasDisconnected) {
         io.to(roomId).emit("playerStatus", {
@@ -488,6 +496,9 @@ function registerRoomHandlers({
       if (blitzState) {
         socket.emit("blitz:state", blitzState);
       }
+      if (timeTrialState) {
+        socket.emit("timeTrial:state", timeTrialState);
+      }
       io.to(roomId).emit("roomUpdated", publicState);
       if (typeof ack === "function") {
         ack({
@@ -496,6 +507,7 @@ function registerRoomHandlers({
           room: publicState,
           pressureState,
           blitzState,
+          timeTrialState,
         });
       }
       return;
@@ -537,12 +549,25 @@ function registerRoomHandlers({
       room.mode === "blitz" && room.blitzState
         ? getPlayerBlitzState(room, socket.data.playerId)
         : null;
+    const timeTrialState =
+      room.mode === "time-trial" && room.timeTrialState
+        ? getPlayerTimeTrialState(room, socket.data.playerId)
+        : null;
     if (blitzState) {
       socket.emit("blitz:state", blitzState);
     }
+    if (timeTrialState) {
+      socket.emit("timeTrial:state", timeTrialState);
+    }
     io.to(roomId).emit("roomUpdated", publicState);
     if (typeof ack === "function") {
-      ack({ ok: true, reconnected: false, room: publicState, blitzState });
+      ack({
+        ok: true,
+        reconnected: false,
+        room: publicState,
+        blitzState,
+        timeTrialState,
+      });
     }
   });
 
@@ -746,8 +771,10 @@ function registerRoomHandlers({
 
     room.clearCountdownTimer();
     clearBlitzTimers(room);
+    clearTimeTrialTimers(room);
     room.pressureState = null;
     room.blitzState = null;
+    room.timeTrialState = null;
     room.winnerPlayerId = null;
     room.status = "WAITING";
     for (const p of room.activePlayers) {

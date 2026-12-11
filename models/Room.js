@@ -9,6 +9,7 @@ const {
   sanitizePuzzleCount,
   clearBlitzTimers,
 } = require("../services/blitzEngine");
+const { clearTimeTrialTimers } = require("../services/timeTrialEngine");
 
 const DEFAULT_MAX_PLAYERS = 8;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
@@ -105,6 +106,7 @@ class Room {
     // Mode-specific authoritative state (server-side only; private puzzles never leak in toPublicState)
     this.pressureState = null;
     this.blitzState = null;
+    this.timeTrialState = null;
 
     // Per-room session score tracking (persists across rematches within this room)
     this.matchesPlayed = 0;
@@ -325,6 +327,7 @@ class Room {
   toPublicState() {
     const boards = this.pressureState?.boards || null;
     const blitzPlayers = this.blitzState?.players || null;
+    const timeTrialPlayers = this.timeTrialState?.players || null;
     return {
       roomId: this.roomId,
       type: this.type,
@@ -336,13 +339,23 @@ class Room {
       puzzleCount: this.puzzleCount,
       durationSeconds: this.durationSeconds,
       maxPlayers: this.maxPlayers,
-      startsAt: this.pressureState?.startsAt || this.blitzState?.startsAt || null,
-      roundStartedAt: this.blitzState?.roundStartedAt || null,
+      startsAt:
+        this.pressureState?.startsAt ||
+        this.blitzState?.startsAt ||
+        this.timeTrialState?.startsAt ||
+        null,
+      roundStartedAt:
+        this.blitzState?.roundStartedAt ||
+        this.timeTrialState?.roundStartedAt ||
+        null,
+      endsAt: this.timeTrialState?.endsAt || null,
       playerOrder: this.pressureState
         ? [...this.pressureState.playerOrder]
         : this.blitzState
           ? [...this.blitzState.playerOrder]
-          : [],
+          : this.timeTrialState
+            ? [...this.timeTrialState.playerOrder]
+            : [],
       hostPlayerId: this.hostPlayerId,
       matchesPlayed: this.matchesPlayed,
       sessionScores: this.getSessionScoresSnapshot(),
@@ -358,6 +371,9 @@ class Room {
           base.finished = bp.finished;
           base.completionTimeMs = bp.completionTimeMs;
           base.dnf = bp.dnf;
+        }
+        if (timeTrialPlayers && timeTrialPlayers[player.playerId]) {
+          base.score = timeTrialPlayers[player.playerId].score;
         }
         return base;
       }),
@@ -400,6 +416,7 @@ class Room {
   destroy() {
     this.clearCountdownTimer();
     clearBlitzTimers(this);
+    clearTimeTrialTimers(this);
     if (this.inactivityTimerId) {
       clearTimeout(this.inactivityTimerId);
       this.inactivityTimerId = null;

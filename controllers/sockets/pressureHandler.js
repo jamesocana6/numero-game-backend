@@ -10,6 +10,10 @@ const {
   startBlitzMatch,
   handleBlitzRematch,
 } = require("./blitzHandler");
+const {
+  startTimeTrialMatch,
+  handleTimeTrialRematch,
+} = require("./timeTrialHandler");
 
 const DEFAULT_COUNTDOWN_MS = 0;
 
@@ -120,7 +124,9 @@ function registerPressureHandlers({
   defaultCountdownMs = DEFAULT_COUNTDOWN_MS,
   silentCutoffMs = undefined,
   failsafeTimeoutMs = undefined,
+  timeTrialDurationMs = undefined,
   puzzleGenerator = undefined,
+  puzzleBatchFetcher = undefined,
   now = Date.now,
 }) {
   const handleStart = (payload = {}, ack) => {
@@ -225,22 +231,36 @@ function registerPressureHandlers({
       return;
     }
 
-    // Start time-trial room match state
-    room.clearCountdownTimer();
-    room.pressureState = null;
-    room.blitzState = null;
-    room.winnerPlayerId = null;
-    for (const p of activePlayers) {
-      p.resetForMatch();
-    }
-    room.status = "ACTIVE";
-    room.touchActivity();
+    if (room.mode === "time-trial") {
+      const effectiveCountdownMs =
+        typeof payload?.countdownMs === "number" && payload.countdownMs >= 0
+          ? payload.countdownMs
+          : defaultCountdownMs;
 
-    const publicState = room.toPublicState();
-    io.to(room.roomId).emit("roomUpdated", publicState);
-    if (typeof ack === "function") {
-      ack({ ok: true, room: publicState });
+      const result = startTimeTrialMatch({
+        io,
+        room,
+        activeRooms,
+        difficulty: payload?.difficulty,
+        durationMs: timeTrialDurationMs,
+        countdownMs: effectiveCountdownMs,
+        puzzleGenerator,
+        puzzleBatchFetcher,
+        now,
+        emitRoomUpdated: true,
+      });
+
+      if (!result.ok) {
+        return fail(result.error);
+      }
+
+      if (typeof ack === "function") {
+        ack({ ok: true, room: result.room });
+      }
+      return;
     }
+
+    return fail("Unsupported game mode");
   };
 
   socket.on("startGame", handleStart);
@@ -431,6 +451,22 @@ function registerPressureHandlers({
         silentCutoffMs,
         failsafeTimeoutMs,
         puzzleGenerator,
+        now,
+      });
+    }
+
+    if (!pressureOnly && room.mode === "time-trial") {
+      return handleTimeTrialRematch({
+        io,
+        socket,
+        activeRooms,
+        socketToRoom,
+        payload,
+        ack,
+        defaultCountdownMs,
+        durationMs: timeTrialDurationMs,
+        puzzleGenerator,
+        puzzleBatchFetcher,
         now,
       });
     }

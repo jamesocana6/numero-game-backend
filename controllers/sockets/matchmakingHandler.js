@@ -1,6 +1,7 @@
 const Room = require("../../models/Room.js");
 const { startPressureMatch } = require("./pressureHandler");
 const { startBlitzMatch } = require("./blitzHandler");
+const { startTimeTrialMatch } = require("./timeTrialHandler");
 const {
   generateRoomCode,
   resolveDisplayName,
@@ -106,7 +107,9 @@ function registerMatchmakingHandlers({
   defaultCountdownMs = 0,
   silentCutoffMs = undefined,
   failsafeTimeoutMs = undefined,
+  timeTrialDurationMs = undefined,
   puzzleGenerator = undefined,
+  puzzleBatchFetcher = undefined,
   now = Date.now,
 }) {
   // Enters Quick Play matchmaking for the requested mode (defaults to "blitz")
@@ -228,6 +231,22 @@ function registerMatchmakingHandlers({
         silentCutoffMs,
         failsafeTimeoutMs,
         puzzleGenerator,
+        now,
+        emitMatchFound: true,
+        emitRoomUpdated: true,
+      });
+      if (started.ok) {
+        publicState = started.room;
+      }
+    } else if (mode === "time-trial") {
+      const started = startTimeTrialMatch({
+        io,
+        room,
+        activeRooms,
+        durationMs: timeTrialDurationMs,
+        countdownMs: defaultCountdownMs,
+        puzzleGenerator,
+        puzzleBatchFetcher,
         now,
         emitMatchFound: true,
         emitRoomUpdated: true,
