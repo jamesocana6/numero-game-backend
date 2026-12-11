@@ -1,0 +1,620 @@
+const crypto = require("node:crypto");
+const Room = require("../../models/Room.js");
+const { normalizeDifficulty } = require("../../services/solutionValidator");
+const {
+  ALLOWED_POINTS_TO_WIN,
+  sanitizePointsToWin,
+  getPlayerPressureState,
+  forfeitPressureMatch,
+} = require("../../services/pressureEngine");
+
+// Excludes visually ambiguous characters (0/O, 1/I/L) for easier code sharing
+const ROOM_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const ROOM_CODE_LENGTH = 6;
+const STRICT_MODE_MAP = new Map([
+  ["pressure", "pressure"],
+  ["blitz", "blitz"],
+  ["time-trial", "time-trial"],
+  ["timetrial", "time-trial"],
+  ["time_trial", "time-trial"],
+]);
+const STRICT_DIFFICULTY_MAP = new Map([
+  ["e", "e"],
+  ["easy", "e"],
+  ["m", "m"],
+  ["normal", "m"],
+  ["medium", "m"],
+  ["h", "h"],
+  ["hard", "h"],
+]);
+const ALLOWED_DURATION_SET = new Set(Room.ALLOWED_DURATION_SECONDS);
+
+const DEFAULT_RECONNECT_GRACE_MS = 15 * 1000; // 15 seconds for page refresh / brief drop
+const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes of no room activity
+
+/**
+ * Generates a unique, cryptographically random 6-character room code
+ * guaranteed not to collide with any currently active room.
+ */
+function generateRoomCode(activeRooms) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const bytes = crypto.randomBytes(ROOM_CODE_LENGTH);
+    let code = "";
+    for (let i = 0; i < ROOM_CODE_LENGTH; i++) {
+      code += ROOM_CODE_ALPHABET[bytes[i] % ROOM_CODE_ALPHABET.length];
+    }
+    if (!activeRooms.has(code)) {
+      return code;
+    }
+  }
+  throw new Error("Failed to generate a unique room code");
+}
+
+/**
+ * Trims and uppercases an incoming room code so lookups are case-insensitive.
+ */
+function normalizeRoomId(rawRoomId) {
+  if (typeof rawRoomId !== "string") return "";
+  return rawRoomId.trim().toUpperCase();
+}
+
+/**
+ * Validates the requested puzzle difficulty (`"e"`, `"m"`, `"h"`, or full names), falling back to `"m"`.
+ */
+function sanitizeDifficulty(rawDifficulty) {
+  return normalizeDifficulty(rawDifficulty);
+}
+
+/**
+ * Strictly parses an explicit mode string; returns canonical mode or null if unsupported.
+ */
+function parseModeStrict(rawMode) {
+  if (typeof rawMode !== "string") return null;
+  const cleaned = rawMode.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  return STRICT_MODE_MAP.get(cleaned) || null;
+}
+
+/**
+ * Strictly parses an explicit difficulty string; returns `"e" | "m" | "h"` or null if unsupported.
+ */
+function parseDifficultyStrict(rawDifficulty) {
+  if (typeof rawDifficulty !== "string") return null;
+  const cleaned = rawDifficulty.trim().toLowerCase();
+  return STRICT_DIFFICULTY_MAP.get(cleaned) || null;
+}
+
+/**
+ * Strictly parses `pointsToWin` (3, 5, or 7); returns integer or null if invalid.
+ */
+function parsePointsToWinStrict(rawValue) {
+  const parsed = Number(rawValue);
+  if (Number.isInteger(parsed) && ALLOWED_POINTS_TO_WIN.has(parsed)) {
+    return parsed;
+  }
+  return null;
+}
+
+/**
+ * Strictly parses `durationSeconds` (60, 90, or 120); returns integer or null if invalid.
+ */
+function parseDurationSecondsStrict(rawValue) {
+  const parsed = Number(rawValue);
+  if (Number.isInteger(parsed) && ALLOWED_DURATION_SET.has(parsed)) {
+    return parsed;
+  }
+  return null;
+}
+
+/**
+ * Chooses the player's display name, prioritizing their verified account username
+ * over any client-supplied guest name.
+ */
+function resolveDisplayName(socket, rawUsername) {
+  if (socket.data?.username) return socket.data.username;
+  if (typeof rawUsername === "string" && rawUsername.trim()) {
+    return rawUsername.trim().slice(0, 24);
+  }
+  return "Player";
+}
+
+/**
+ * Attaches the AFK inactivity timeout monitor to a room so idle rooms notify
+ * connected clients, clean up socketToRoom entries, and free memory.
+ */
+function attachInactivityMonitor({
+  io,
+  room,
+  activeRooms,
+  socketToRoom,
+  inactivityTimeoutMs = DEFAULT_INACTIVITY_TIMEOUT_MS,
+}) {
+  room.startInactivityMonitor(activeRooms, {
+    timeoutMs: inactivityTimeoutMs,
+    onTimeout: (expiredRoom) => {
+      for (const player of Object.values(expiredRoom.players)) {
+        if (player.socketId) {
+          socketToRoom.delete(player.socketId);
+        }
+      }
+      io.to(expiredRoom.roomId).emit("roomClosed", {
+        roomId: expiredRoom.roomId,
+        reason: "inactivity",
+      });
+    },
+  });
+}
+
+/**
+ * Finalizes permanent removal of a player from a room (either after an explicit leave
+ * or after their disconnect grace timer expires), handles active Pressure forfeits without
+ * corrupting sessionScores, and tears down empty rooms.
+ */
+function finalizePlayerRemoval({ io, room, playerId, activeRooms }) {
+  const removedPlayer = room.removePlayer(playerId);
+  if (!removedPlayer) return;
+
+  if (
+    room.mode === "pressure" &&
+    (room.status === "ACTIVE" || room.status === "COUNTDOWN") &&
+    room.isHeadToHead()
+  ) {
+    const forfeitPayload = forfeitPressureMatch(room, removedPlayer);
+    if (forfeitPayload) {
+      io.to(room.roomId).emit("pressure:gameOver", forfeitPayload);
+    }
+  }
+
+  if (room.playerCount === 0) {
+    room.destroy();
+    activeRooms.delete(room.roomId);
+    console.log(`Room ${room.roomId} destroyed (empty).`);
+    return;
+  }
+
+  io.to(room.roomId).emit("playerStatus", {
+    playerId: removedPlayer.playerId,
+    status: "left",
+  });
+  io.to(room.roomId).emit("roomUpdated", room.toPublicState());
+}
+
+/**
+ * Removes or temporarily detaches a socket from its current room (O(1) via socketToRoom).
+ * - On explicit leave (`reason === "leave"`): removes immediately and triggers forfeit if mid-match.
+ * - On disconnect (`reason === "disconnect"`): keeps the player's seat reserved for
+ *   `reconnectGraceMs` so page refreshes restore their exact board and score.
+ */
+function leaveCurrentRoom({
+  io,
+  socket,
+  activeRooms,
+  socketToRoom,
+  reason = "leave",
+  reconnectGraceMs = DEFAULT_RECONNECT_GRACE_MS,
+}) {
+  const currentRoomId = socketToRoom.get(socket.id);
+  if (!currentRoomId) return;
+
+  socketToRoom.delete(socket.id);
+  socket.leave(currentRoomId);
+
+  const room = activeRooms.get(currentRoomId);
+  if (!room) return;
+
+  const player =
+    room.getPlayer(socket.data?.playerId) || room.getPlayerBySocketId(socket.id);
+  if (!player) return;
+
+  // Guard against stale disconnects firing after the player already reconnected on a new socket
+  if (player.socketId !== socket.id) return;
+
+  if (reason === "leave") {
+    finalizePlayerRemoval({
+      io,
+      room,
+      playerId: player.playerId,
+      activeRooms,
+    });
+    return;
+  }
+
+  // Temporary disconnect: hold the seat for reconnectGraceMs before removing/forfeiting
+  player.connected = false;
+  player.clearDisconnectTimer();
+  player.disconnectTimerId = setTimeout(() => {
+    // Only finalize if the room is still active and the player did not reconnect
+    if (activeRooms.get(currentRoomId) !== room) return;
+    if (player.connected) return;
+
+    finalizePlayerRemoval({
+      io,
+      room,
+      playerId: player.playerId,
+      activeRooms,
+    });
+  }, reconnectGraceMs);
+
+  io.to(currentRoomId).emit("playerStatus", {
+    playerId: player.playerId,
+    status: "disconnected",
+  });
+  io.to(currentRoomId).emit("roomUpdated", room.toPublicState());
+}
+
+/**
+ * Registers private room Socket.IO listeners (`createRoom`, `joinRoom`, `leaveRoom`)
+ * for a single connected socket.
+ */
+function registerRoomHandlers({
+  io,
+  socket,
+  activeRooms,
+  socketToRoom,
+  unmatchedPlayers = null,
+  inactivityTimeoutMs = DEFAULT_INACTIVITY_TIMEOUT_MS,
+}) {
+  // Helper to ensure a player creating or joining a private room is removed from any Quick Play queue
+  const clearQuickMatchEntry = () => {
+    if (!unmatchedPlayers) return;
+    const playerId = socket.data?.playerId;
+    const queues =
+      unmatchedPlayers instanceof Map
+        ? Array.from(unmatchedPlayers.values())
+        : Array.isArray(unmatchedPlayers)
+          ? [unmatchedPlayers]
+          : [];
+
+    for (const queue of queues) {
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (
+          queue[i].socket.id === socket.id ||
+          (playerId && queue[i].playerId === playerId)
+        ) {
+          queue.splice(i, 1);
+        }
+      }
+    }
+  };
+
+  // Creates a new private room, joins the creator, and broadcasts roomUpdated
+  socket.on("createRoom", (payload = {}, ack) => {
+    const {
+      username,
+      mode: rawMode,
+      difficulty,
+      pointsToWin,
+      durationSeconds,
+    } = payload || {};
+
+    clearQuickMatchEntry();
+
+    // Ensure the socket isn't left behind as a ghost in a previous room
+    leaveCurrentRoom({
+      io,
+      socket,
+      activeRooms,
+      socketToRoom,
+      reason: "leave",
+    });
+
+    const mode = Room.normalizeMode(rawMode);
+    const roomId = generateRoomCode(activeRooms);
+    const room = new Room(roomId, {
+      type: "private",
+      mode,
+      difficulty: sanitizeDifficulty(difficulty),
+      pointsToWin: sanitizePointsToWin(pointsToWin),
+      durationSeconds: Room.sanitizeDurationSeconds(durationSeconds),
+    });
+
+    activeRooms.set(roomId, room);
+    attachInactivityMonitor({
+      io,
+      room,
+      activeRooms,
+      socketToRoom,
+      inactivityTimeoutMs,
+    });
+
+    socket.join(roomId);
+    socketToRoom.set(socket.id, roomId);
+
+    const displayName = resolveDisplayName(socket, username);
+    room.addPlayer(
+      socket.id,
+      displayName,
+      socket.data.userId,
+      socket.data.playerId,
+    );
+
+    const publicState = room.toPublicState();
+    io.to(roomId).emit("roomUpdated", publicState);
+    if (typeof ack === "function") {
+      ack({ ok: true, room: publicState });
+    }
+  });
+
+  // Joins an existing room by code, or reattaches a refreshing player within the grace window
+  socket.on("joinRoom", (payload = {}, ack) => {
+    const { roomId: rawRoomId, username } = payload || {};
+    const roomId = normalizeRoomId(rawRoomId);
+
+    const fail = (message) => {
+      socket.emit("joinError", { message });
+      if (typeof ack === "function") {
+        ack({ ok: false, error: message });
+      }
+    };
+
+    if (!roomId) {
+      return fail("Room code is required");
+    }
+
+    const room = activeRooms.get(roomId);
+    if (!room) {
+      return fail("Room not found");
+    }
+
+    // Check for an existing seat belonging to this playerId (handles page refreshes & mid-match reconnects)
+    const existingPlayer = room.getPlayer(socket.data.playerId);
+    if (existingPlayer) {
+      const wasDisconnected = !existingPlayer.connected;
+      if (existingPlayer.socketId && existingPlayer.socketId !== socket.id) {
+        socketToRoom.delete(existingPlayer.socketId);
+      }
+
+      room.reattachPlayer(existingPlayer.playerId, socket.id);
+      socket.join(roomId);
+      socketToRoom.set(socket.id, roomId);
+
+      const publicState = room.toPublicState();
+      const pressureState =
+        room.mode === "pressure" && room.pressureState
+          ? getPlayerPressureState(room, existingPlayer.playerId)
+          : null;
+
+      if (wasDisconnected) {
+        io.to(roomId).emit("playerStatus", {
+          playerId: existingPlayer.playerId,
+          status: "reconnected",
+        });
+      }
+      if (pressureState) {
+        socket.emit("pressure:state", pressureState);
+      }
+      io.to(roomId).emit("roomUpdated", publicState);
+      if (typeof ack === "function") {
+        ack({
+          ok: true,
+          reconnected: wasDisconnected,
+          room: publicState,
+          pressureState,
+        });
+      }
+      return;
+    }
+
+    if (room.status !== "WAITING") {
+      return fail("Match already in progress");
+    }
+
+    if (room.isFull()) {
+      return fail("Room is full");
+    }
+
+    // Leave any different room or Quick Play queue before entering this room
+    clearQuickMatchEntry();
+    leaveCurrentRoom({
+      io,
+      socket,
+      activeRooms,
+      socketToRoom,
+      reason: "leave",
+    });
+
+    room.cancelDestructionCountdown();
+    socket.join(roomId);
+    socketToRoom.set(socket.id, roomId);
+
+    const displayName = resolveDisplayName(socket, username);
+    room.addPlayer(
+      socket.id,
+      displayName,
+      socket.data.userId,
+      socket.data.playerId,
+    );
+
+    const publicState = room.toPublicState();
+    io.to(roomId).emit("roomUpdated", publicState);
+    if (typeof ack === "function") {
+      ack({ ok: true, reconnected: false, room: publicState });
+    }
+  });
+
+  // Allows the host to change mode, difficulty, pointsToWin, or durationSeconds inside a WAITING private room
+  socket.on("updateRoomSettings", (payload = {}, ack) => {
+    const fail = (error) => {
+      if (typeof ack === "function") ack({ ok: false, error });
+    };
+
+    const currentRoomId =
+      normalizeRoomId(payload?.roomId) || socketToRoom.get(socket.id);
+    if (!currentRoomId) return fail("Room not found.");
+
+    const room = activeRooms.get(currentRoomId);
+    if (!room) return fail("Room not found.");
+
+    const player = room.getPlayer(socket.data.playerId);
+    if (!player || room.hostPlayerId !== player.playerId) {
+      return fail("Only the host can change room settings.");
+    }
+
+    if (room.status !== "WAITING" || room.type !== "private") {
+      return fail("Settings can only be changed while waiting.");
+    }
+
+    // Validate mode (default to current room.mode when omitted)
+    let nextMode = room.mode;
+    if (payload?.mode !== undefined) {
+      const parsedMode = parseModeStrict(payload.mode);
+      if (!parsedMode) {
+        return fail("Unsupported game mode.");
+      }
+      nextMode = parsedMode;
+    }
+
+    // Validate difficulty (normalize aliases, reject unsupported values)
+    let nextDifficulty = room.difficulty;
+    if (payload?.difficulty !== undefined) {
+      const parsedDifficulty = parseDifficultyStrict(payload.difficulty);
+      if (!parsedDifficulty) {
+        return fail("Unsupported difficulty.");
+      }
+      nextDifficulty = parsedDifficulty;
+    }
+
+    // Validate mode-specific win/duration settings
+    let nextPointsToWin = room.pointsToWin;
+    let nextDurationSeconds = room.durationSeconds;
+
+    if (nextMode === "time-trial") {
+      if (payload?.durationSeconds !== undefined) {
+        const parsedDuration = parseDurationSecondsStrict(
+          payload.durationSeconds,
+        );
+        if (parsedDuration === null) {
+          return fail("Unsupported durationSeconds.");
+        }
+        nextDurationSeconds = parsedDuration;
+      } else {
+        nextDurationSeconds = Room.sanitizeDurationSeconds(room.durationSeconds);
+      }
+    } else {
+      const rawPoints =
+        payload?.pointsToWin !== undefined
+          ? payload.pointsToWin
+          : payload?.scoreToWin;
+      if (rawPoints !== undefined) {
+        const parsedPoints = parsePointsToWinStrict(rawPoints);
+        if (parsedPoints === null) {
+          return fail("Unsupported pointsToWin.");
+        }
+        nextPointsToWin = parsedPoints;
+      } else {
+        nextPointsToWin = sanitizePointsToWin(room.pointsToWin);
+      }
+    }
+
+    const settingsChanged =
+      nextMode !== room.mode ||
+      nextDifficulty !== room.difficulty ||
+      (nextMode === "time-trial"
+        ? nextDurationSeconds !== room.durationSeconds
+        : nextPointsToWin !== room.pointsToWin);
+
+    room.mode = nextMode;
+    room.difficulty = nextDifficulty;
+    if (nextMode === "time-trial") {
+      room.durationSeconds = nextDurationSeconds;
+    } else {
+      room.pointsToWin = nextPointsToWin;
+      room.scoreToWin = nextPointsToWin;
+    }
+
+    // Reset ready states when any setting actually changed so players re-confirm under new rules
+    if (settingsChanged) {
+      for (const p of Object.values(room.players)) {
+        p.ready = false;
+      }
+    }
+
+    room.touchActivity();
+
+    const publicState = room.toPublicState();
+    io.to(room.roomId).emit("roomUpdated", publicState);
+    if (typeof ack === "function") {
+      ack({ ok: true, room: publicState });
+    }
+  });
+
+  // Allows the host to switch game mode/settings between matches (e.g. End Modal "Switch Mode" CTA)
+  socket.on("switchMode", (payload = {}, ack) => {
+    const fail = (error) => {
+      if (typeof ack === "function") ack({ ok: false, error });
+    };
+
+    const currentRoomId =
+      normalizeRoomId(payload?.roomId) || socketToRoom.get(socket.id);
+    if (!currentRoomId) return fail("Room not found");
+
+    const room = activeRooms.get(currentRoomId);
+    if (!room) return fail("Room not found");
+
+    const player = room.getPlayer(socket.data.playerId);
+    if (!player) return fail("Player is not in this room");
+
+    if (room.hostPlayerId !== player.playerId) {
+      return fail("Only the room host can switch modes");
+    }
+
+    if (room.status === "ACTIVE" || room.status === "COUNTDOWN") {
+      return fail("Cannot switch mode while a match is active");
+    }
+
+    if (payload?.mode !== undefined) {
+      room.mode = Room.normalizeMode(payload.mode);
+    }
+    if (payload?.difficulty !== undefined) {
+      room.difficulty = sanitizeDifficulty(payload.difficulty);
+    }
+    if (payload?.pointsToWin !== undefined) {
+      room.pointsToWin = sanitizePointsToWin(payload.pointsToWin);
+      room.scoreToWin = room.pointsToWin;
+    }
+    if (payload?.durationSeconds !== undefined) {
+      room.durationSeconds = Room.sanitizeDurationSeconds(
+        payload.durationSeconds,
+      );
+    }
+
+    room.clearCountdownTimer();
+    room.pressureState = null;
+    room.winnerPlayerId = null;
+    room.status = "WAITING";
+    for (const p of room.activePlayers) {
+      p.resetForMatch();
+    }
+    room.touchActivity();
+
+    const publicState = room.toPublicState();
+    io.to(room.roomId).emit("roomUpdated", publicState);
+    if (typeof ack === "function") {
+      ack({ ok: true, room: publicState });
+    }
+  });
+
+  // Explicitly removes the socket from its current room
+  socket.on("leaveRoom", (_payload, ack) => {
+    leaveCurrentRoom({
+      io,
+      socket,
+      activeRooms,
+      socketToRoom,
+      reason: "leave",
+    });
+    if (typeof ack === "function") {
+      ack({ ok: true });
+    }
+  });
+}
+
+// Exposed for socketHub disconnect cleanup, matchmaking (Task 5), and tests
+registerRoomHandlers.leaveCurrentRoom = leaveCurrentRoom;
+registerRoomHandlers.generateRoomCode = generateRoomCode;
+registerRoomHandlers.resolveDisplayName = resolveDisplayName;
+registerRoomHandlers.attachInactivityMonitor = attachInactivityMonitor;
+registerRoomHandlers.DEFAULT_RECONNECT_GRACE_MS = DEFAULT_RECONNECT_GRACE_MS;
+registerRoomHandlers.DEFAULT_INACTIVITY_TIMEOUT_MS =
+  DEFAULT_INACTIVITY_TIMEOUT_MS;
+
+module.exports = registerRoomHandlers;
