@@ -196,7 +196,7 @@ describe("Private group rooms (2+ players), observers, and mode threshold rules"
     }
   });
 
-  it("auto-switches mode across 2 <-> 3+ threshold in WAITING while keeping time-trial unchanged", async () => {
+  it("auto-switches pressure -> blitz at 3+ players in WAITING while keeping blitz and time-trial unchanged across 2 <-> 3+", async () => {
     const harness = createHarness();
     try {
       const p1 = harness.connectClient("s1", "p1", "P1");
@@ -219,7 +219,7 @@ describe("Private group rooms (2+ players), observers, and mode threshold rules"
         true,
       );
 
-      // Ready all 3, then p3 leaves -> drops to 2 players -> auto-switches blitz -> pressure & resets ready
+      // Ready all 3, then p3 leaves -> drops to 2 players -> blitz stays blitz (supports 2+ players)
       await p1.send("playerReady", { ready: true });
       await p2.send("playerReady", { ready: true });
       await p3.send("playerReady", { ready: true });
@@ -228,9 +228,9 @@ describe("Private group rooms (2+ players), observers, and mode threshold rules"
       await p3.send("leaveRoom", {});
       const afterLeave = p1.received.find((e) => e.event === "roomUpdated");
       assert.ok(afterLeave);
-      assert.equal(afterLeave.payload.mode, "pressure");
+      assert.equal(afterLeave.payload.mode, "blitz");
       assert.equal(
-        afterLeave.payload.players.every((p) => p.ready === false),
+        afterLeave.payload.players.every((p) => p.ready === true),
         true,
       );
 

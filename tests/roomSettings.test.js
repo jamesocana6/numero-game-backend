@@ -215,15 +215,16 @@ describe("updateRoomSettings socket handler", () => {
       assert.equal(guestUpdate.payload.difficulty, "h");
       assert.equal(guestUpdate.payload.durationSeconds, 90);
 
-      // Blitz is rejected with only 2 players
+      // Blitz is allowed with 2 players (1v1) and supports puzzleCount (5, 10, 15)
       const blitz2p = await host.send("updateRoomSettings", {
         mode: "blitz",
-        pointsToWin: 7,
+        puzzleCount: 5,
       });
-      assert.equal(blitz2p.ok, false);
-      assert.match(blitz2p.error, /3 players/i);
+      assert.equal(blitz2p.ok, true);
+      assert.equal(blitz2p.room.mode, "blitz");
+      assert.equal(blitz2p.room.puzzleCount, 5);
 
-      // Add a 3rd player -> now blitz + pointsToWin = 7 is allowed, while pressure is rejected
+      // Add a 3rd player -> pressure is rejected, while blitz + puzzleCount = 15 is allowed
       const guest2 = harness.connectClient("s3", "p3", "Guest2");
       await guest2.send("joinRoom", { roomId });
       await host.send("playerReady", { ready: true });
@@ -239,13 +240,12 @@ describe("updateRoomSettings socket handler", () => {
       const blitzRes = await host.send("updateRoomSettings", {
         mode: "blitz",
         difficulty: "easy",
-        pointsToWin: 7,
+        puzzleCount: 15,
       });
       assert.equal(blitzRes.ok, true);
       assert.equal(blitzRes.room.mode, "blitz");
       assert.equal(blitzRes.room.difficulty, "e");
-      assert.equal(blitzRes.room.pointsToWin, 7);
-      assert.equal(blitzRes.room.scoreToWin, 7);
+      assert.equal(blitzRes.room.puzzleCount, 15);
       assert.equal(room.getPlayer("p1").ready, false);
       assert.equal(room.getPlayer("p2").ready, false);
       assert.equal(room.getPlayer("p3").ready, false);
@@ -289,11 +289,18 @@ describe("updateRoomSettings socket handler", () => {
       });
       assert.equal(badDuration.ok, false);
 
+      const badPuzzleCount = await host.send("updateRoomSettings", {
+        mode: "blitz",
+        puzzleCount: 7,
+      });
+      assert.equal(badPuzzleCount.ok, false);
+
       // Room state and ready flag remain completely unchanged after failed validations
       const room = harness.activeRooms.get(roomId);
       assert.equal(room.mode, "pressure");
       assert.equal(room.difficulty, "m");
       assert.equal(room.pointsToWin, 5);
+      assert.equal(room.puzzleCount, 10);
       assert.equal(room.durationSeconds, 60);
       assert.equal(room.getPlayer("p1").ready, true);
     } finally {

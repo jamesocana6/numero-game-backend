@@ -53,15 +53,6 @@ const DIFFICULTY_CONFIG = {
 const DEFAULT_DATASET_DIR = path.join(__dirname, "..", "data");
 const datasetCache = new Map();
 
-/**
- * Matches frontend `randomNumberToMax`: returns a random integer in `1..max`
- * (clamped to `1..91` when `difficulty === "e"`).
- */
-function randomNumberToMax({ max = MAX_TARGET_VALUE, difficulty } = {}) {
-  const effectiveMax = difficulty === "e" ? EASY_MAX_TARGET_VALUE : max;
-  return Math.floor(Math.random() * effectiveMax) + 1;
-}
-
 function randomInt(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
@@ -460,9 +451,6 @@ function generatePuzzleBatch(
 module.exports = {
   MAX_TARGET_VALUE,
   EASY_MAX_TARGET_VALUE,
-  DIFFICULTY_CONFIG,
-  randomNumberToMax,
-  shuffleWithIndexMap,
   buildNumTiles,
   toPublicPuzzle,
   generatePuzzle,

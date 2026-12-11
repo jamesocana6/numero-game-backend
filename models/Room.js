@@ -4,6 +4,11 @@ const {
   DEFAULT_POINTS_TO_WIN,
   sanitizePointsToWin,
 } = require("../services/pressureEngine");
+const {
+  DEFAULT_PUZZLE_COUNT,
+  sanitizePuzzleCount,
+  clearBlitzTimers,
+} = require("../services/blitzEngine");
 
 const DEFAULT_MAX_PLAYERS = 8;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
@@ -14,11 +19,13 @@ const ALLOWED_DURATION_SECONDS = new Set([60, 90, 120]);
 
 /**
  * Returns the allowed game modes for a given active player count in private rooms:
- * - 1-2 players: pressure or time-trial
+ * - 1-2 players: pressure, blitz, or time-trial
  * - 3+ players: blitz or time-trial
  */
 function getAllowedModesForPlayerCount(playerCount) {
-  return playerCount >= 3 ? ["blitz", "time-trial"] : ["pressure", "time-trial"];
+  return playerCount >= 3
+    ? ["blitz", "time-trial"]
+    : ["pressure", "blitz", "time-trial"];
 }
 
 /**
@@ -76,6 +83,7 @@ class Room {
       mode = DEFAULT_MODE,
       difficulty = "m",
       pointsToWin = DEFAULT_POINTS_TO_WIN,
+      puzzleCount = DEFAULT_PUZZLE_COUNT,
       durationSeconds = DEFAULT_DURATION_SECONDS,
       maxPlayers = DEFAULT_MAX_PLAYERS,
     } = {},
@@ -85,7 +93,8 @@ class Room {
     this.mode = normalizeMode(mode); // 'pressure' | 'blitz' | 'time-trial'
     this.difficulty = normalizeDifficulty(difficulty); // 'e' | 'm' | 'h'
     this.pointsToWin = sanitizePointsToWin(pointsToWin); // 3 | 5 | 7 (default 5)
-    this.scoreToWin = this.pointsToWin; // Synced alias for Blitz / Pressure clients
+    this.scoreToWin = this.pointsToWin; // Synced alias for Pressure clients
+    this.puzzleCount = sanitizePuzzleCount(puzzleCount); // 5 | 10 | 15 (default 10)
     this.durationSeconds = sanitizeDurationSeconds(durationSeconds); // 60 | 90 | 120 (default 60)
     this.maxPlayers = maxPlayers;
     this.hostPlayerId = null; // Persistent playerId of the room host
@@ -95,6 +104,7 @@ class Room {
 
     // Mode-specific authoritative state (server-side only; private puzzles never leak in toPublicState)
     this.pressureState = null;
+    this.blitzState = null;
 
     // Per-room session score tracking (persists across rematches within this room)
     this.matchesPlayed = 0;
@@ -103,7 +113,6 @@ class Room {
     // Lifecycle & cleanup timers
     this.lastActivityAt = Date.now();
     this.countdownTimerId = null;
-    this.destructionTimerId = null;
     this.inactivityTimerId = null;
     this._inactivityConfig = null;
   }
@@ -144,7 +153,6 @@ class Room {
     if (!player) return null;
 
     player.clearDisconnectTimer();
-    this.cancelDestructionCountdown();
     player.socketId = newSocketId;
     player.connected = true;
     this.touchActivity();
@@ -190,10 +198,6 @@ class Room {
 
   get playerCount() {
     return Object.keys(this.players).length;
-  }
-
-  get connectedCount() {
-    return Object.values(this.players).filter((p) => p.connected).length;
   }
 
   get activePlayers() {
@@ -320,6 +324,7 @@ class Room {
    */
   toPublicState() {
     const boards = this.pressureState?.boards || null;
+    const blitzPlayers = this.blitzState?.players || null;
     return {
       roomId: this.roomId,
       type: this.type,
@@ -328,10 +333,16 @@ class Room {
       difficulty: this.difficulty,
       pointsToWin: this.pointsToWin,
       scoreToWin: this.scoreToWin,
+      puzzleCount: this.puzzleCount,
       durationSeconds: this.durationSeconds,
       maxPlayers: this.maxPlayers,
-      startsAt: this.pressureState?.startsAt || null,
-      playerOrder: this.pressureState ? [...this.pressureState.playerOrder] : [],
+      startsAt: this.pressureState?.startsAt || this.blitzState?.startsAt || null,
+      roundStartedAt: this.blitzState?.roundStartedAt || null,
+      playerOrder: this.pressureState
+        ? [...this.pressureState.playerOrder]
+        : this.blitzState
+          ? [...this.blitzState.playerOrder]
+          : [],
       hostPlayerId: this.hostPlayerId,
       matchesPlayed: this.matchesPlayed,
       sessionScores: this.getSessionScoresSnapshot(),
@@ -340,6 +351,13 @@ class Room {
         const base = player.toPublicState();
         if (boards && boards[player.playerId]) {
           base.rerollsRemaining = boards[player.playerId].rerollsRemaining;
+        }
+        if (blitzPlayers && blitzPlayers[player.playerId]) {
+          const bp = blitzPlayers[player.playerId];
+          base.puzzlesSolved = bp.puzzlesSolved;
+          base.finished = bp.finished;
+          base.completionTimeMs = bp.completionTimeMs;
+          base.dnf = bp.dnf;
         }
         return base;
       }),
@@ -379,29 +397,9 @@ class Room {
     }, timeoutMs);
   }
 
-  startDestructionCountdown(activeRoomsMap, delayMs = 10000) {
-    this.cancelDestructionCountdown();
-    console.log(
-      `Room ${this.roomId} is empty. Starting ${delayMs / 1000}-second grace period.`,
-    );
-    this.destructionTimerId = setTimeout(() => {
-      console.log(`Grace period ended. Destroying room ${this.roomId}.`);
-      this.destroy();
-      activeRoomsMap.delete(this.roomId);
-    }, delayMs);
-  }
-
-  cancelDestructionCountdown() {
-    if (this.destructionTimerId) {
-      clearTimeout(this.destructionTimerId);
-      this.destructionTimerId = null;
-      console.log(`Room ${this.roomId} saved from destruction.`);
-    }
-  }
-
   destroy() {
     this.clearCountdownTimer();
-    this.cancelDestructionCountdown();
+    clearBlitzTimers(this);
     if (this.inactivityTimerId) {
       clearTimeout(this.inactivityTimerId);
       this.inactivityTimerId = null;
@@ -414,14 +412,9 @@ class Room {
 }
 
 Room.normalizeMode = normalizeMode;
-Room.ALLOWED_MODES = Array.from(ALLOWED_MODES);
-Room.DEFAULT_MODE = DEFAULT_MODE;
 Room.DEFAULT_MAX_PLAYERS = DEFAULT_MAX_PLAYERS;
 Room.ALLOWED_DURATION_SECONDS = Array.from(ALLOWED_DURATION_SECONDS);
-Room.DEFAULT_DURATION_SECONDS = DEFAULT_DURATION_SECONDS;
 Room.sanitizeDurationSeconds = sanitizeDurationSeconds;
-Room.getAllowedModesForPlayerCount = getAllowedModesForPlayerCount;
-Room.getDefaultModeForPlayerCount = getDefaultModeForPlayerCount;
 Room.isModeAllowedForPlayerCount = isModeAllowedForPlayerCount;
 
 module.exports = Room;

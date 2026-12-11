@@ -7,6 +7,13 @@ const {
   getPlayerPressureState,
   forfeitPressureMatch,
 } = require("../../services/pressureEngine");
+const {
+  ALLOWED_PUZZLE_COUNTS,
+  sanitizePuzzleCount,
+  clearBlitzTimers,
+  getPlayerBlitzState,
+} = require("../../services/blitzEngine");
+const { handleBlitzPlayerDisconnect } = require("./blitzHandler");
 
 // Excludes visually ambiguous characters (0/O, 1/I/L) for easier code sharing
 const ROOM_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -106,6 +113,31 @@ function parseDurationSecondsStrict(rawValue) {
 }
 
 /**
+ * Strictly parses Blitz `puzzleCount` (5, 10, or 15); returns integer or null if invalid.
+ */
+function parsePuzzleCountStrict(rawValue) {
+  const parsed = Number(rawValue);
+  if (Number.isInteger(parsed) && ALLOWED_PUZZLE_COUNTS.has(parsed)) {
+    return parsed;
+  }
+  return null;
+}
+
+/**
+ * Sanitizes optional `maxPlayers` on room creation, defaulting to `Room.DEFAULT_MAX_PLAYERS`.
+ * Allows `null` (unlimited) or any integer >= 2 (for large group/classroom Blitz lobbies).
+ */
+function sanitizeMaxPlayers(rawValue) {
+  if (rawValue === undefined) return Room.DEFAULT_MAX_PLAYERS;
+  if (rawValue === null) return null;
+  const parsed = Number(rawValue);
+  if (Number.isInteger(parsed) && parsed >= 2) {
+    return parsed;
+  }
+  return Room.DEFAULT_MAX_PLAYERS;
+}
+
+/**
  * Chooses the player's display name, prioritizing their verified account username
  * over any client-supplied guest name.
  */
@@ -153,9 +185,6 @@ function getDisallowedModeError(mode, playerCount) {
   if (mode === "pressure") {
     return "Pressure mode is only available for 1-2 players.";
   }
-  if (mode === "blitz") {
-    return "Blitz mode requires at least 3 players.";
-  }
   return "Unsupported game mode for current player count.";
 }
 
@@ -187,6 +216,19 @@ function finalizePlayerRemoval({ io, room, playerId, activeRooms }) {
     if (forfeitPayload) {
       io.to(room.roomId).emit("pressure:gameOver", forfeitPayload);
     }
+  }
+
+  if (
+    removedPlayer.role !== "observer" &&
+    room.mode === "blitz" &&
+    (room.status === "ACTIVE" || room.status === "COUNTDOWN") &&
+    room.playerCount > 0
+  ) {
+    handleBlitzPlayerDisconnect({
+      io,
+      room,
+      playerId: removedPlayer.playerId,
+    });
   }
 
   if (room.playerCount === 0) {
@@ -249,6 +291,21 @@ function leaveCurrentRoom({
 
   // Temporary disconnect: hold the seat for reconnectGraceMs before removing/forfeiting
   player.connected = false;
+
+  // In Blitz, disconnecting mid-round before finishing immediately marks the player DNF
+  // and re-checks whether all remaining connected players have finished.
+  if (
+    player.role !== "observer" &&
+    room.mode === "blitz" &&
+    (room.status === "ACTIVE" || room.status === "COUNTDOWN")
+  ) {
+    handleBlitzPlayerDisconnect({
+      io,
+      room,
+      playerId: player.playerId,
+    });
+  }
+
   player.clearDisconnectTimer();
   player.disconnectTimerId = setTimeout(() => {
     // Only finalize if the room is still active and the player did not reconnect
@@ -312,7 +369,9 @@ function registerRoomHandlers({
       mode: rawMode,
       difficulty,
       pointsToWin,
+      puzzleCount,
       durationSeconds,
+      maxPlayers,
     } = payload || {};
 
     clearQuickMatchEntry();
@@ -333,7 +392,9 @@ function registerRoomHandlers({
       mode,
       difficulty: sanitizeDifficulty(difficulty),
       pointsToWin: sanitizePointsToWin(pointsToWin),
+      puzzleCount: sanitizePuzzleCount(puzzleCount),
       durationSeconds: Room.sanitizeDurationSeconds(durationSeconds),
+      maxPlayers: sanitizeMaxPlayers(maxPlayers),
     });
 
     activeRooms.set(roomId, room);
@@ -410,6 +471,10 @@ function registerRoomHandlers({
         existingPlayer.role !== "observer"
           ? getPlayerPressureState(room, existingPlayer.playerId)
           : null;
+      const blitzState =
+        room.mode === "blitz" && room.blitzState
+          ? getPlayerBlitzState(room, existingPlayer.playerId)
+          : null;
 
       if (wasDisconnected) {
         io.to(roomId).emit("playerStatus", {
@@ -420,6 +485,9 @@ function registerRoomHandlers({
       if (pressureState) {
         socket.emit("pressure:state", pressureState);
       }
+      if (blitzState) {
+        socket.emit("blitz:state", blitzState);
+      }
       io.to(roomId).emit("roomUpdated", publicState);
       if (typeof ack === "function") {
         ack({
@@ -427,6 +495,7 @@ function registerRoomHandlers({
           reconnected: wasDisconnected,
           room: publicState,
           pressureState,
+          blitzState,
         });
       }
       return;
@@ -446,7 +515,6 @@ function registerRoomHandlers({
       reason: "leave",
     });
 
-    room.cancelDestructionCountdown();
     socket.join(roomId);
     socketToRoom.set(socket.id, roomId);
 
@@ -465,9 +533,16 @@ function registerRoomHandlers({
     }
 
     const publicState = room.toPublicState();
+    const blitzState =
+      room.mode === "blitz" && room.blitzState
+        ? getPlayerBlitzState(room, socket.data.playerId)
+        : null;
+    if (blitzState) {
+      socket.emit("blitz:state", blitzState);
+    }
     io.to(roomId).emit("roomUpdated", publicState);
     if (typeof ack === "function") {
-      ack({ ok: true, reconnected: false, room: publicState });
+      ack({ ok: true, reconnected: false, room: publicState, blitzState });
     }
   });
 
@@ -518,8 +593,9 @@ function registerRoomHandlers({
       nextDifficulty = parsedDifficulty;
     }
 
-    // Validate mode-specific win/duration settings
+    // Validate mode-specific win/duration/puzzleCount settings
     let nextPointsToWin = room.pointsToWin;
+    let nextPuzzleCount = room.puzzleCount;
     let nextDurationSeconds = room.durationSeconds;
 
     if (nextMode === "time-trial") {
@@ -533,6 +609,16 @@ function registerRoomHandlers({
         nextDurationSeconds = parsedDuration;
       } else {
         nextDurationSeconds = Room.sanitizeDurationSeconds(room.durationSeconds);
+      }
+    } else if (nextMode === "blitz") {
+      if (payload?.puzzleCount !== undefined) {
+        const parsedCount = parsePuzzleCountStrict(payload.puzzleCount);
+        if (parsedCount === null) {
+          return fail("Unsupported puzzleCount.");
+        }
+        nextPuzzleCount = parsedCount;
+      } else {
+        nextPuzzleCount = sanitizePuzzleCount(room.puzzleCount);
       }
     } else {
       const rawPoints =
@@ -555,12 +641,16 @@ function registerRoomHandlers({
       nextDifficulty !== room.difficulty ||
       (nextMode === "time-trial"
         ? nextDurationSeconds !== room.durationSeconds
-        : nextPointsToWin !== room.pointsToWin);
+        : nextMode === "blitz"
+          ? nextPuzzleCount !== room.puzzleCount
+          : nextPointsToWin !== room.pointsToWin);
 
     room.mode = nextMode;
     room.difficulty = nextDifficulty;
     if (nextMode === "time-trial") {
       room.durationSeconds = nextDurationSeconds;
+    } else if (nextMode === "blitz") {
+      room.puzzleCount = nextPuzzleCount;
     } else {
       room.pointsToWin = nextPointsToWin;
       room.scoreToWin = nextPointsToWin;
@@ -645,6 +735,9 @@ function registerRoomHandlers({
       room.pointsToWin = sanitizePointsToWin(payload.pointsToWin);
       room.scoreToWin = room.pointsToWin;
     }
+    if (payload?.puzzleCount !== undefined) {
+      room.puzzleCount = sanitizePuzzleCount(payload.puzzleCount);
+    }
     if (payload?.durationSeconds !== undefined) {
       room.durationSeconds = Room.sanitizeDurationSeconds(
         payload.durationSeconds,
@@ -652,7 +745,9 @@ function registerRoomHandlers({
     }
 
     room.clearCountdownTimer();
+    clearBlitzTimers(room);
     room.pressureState = null;
+    room.blitzState = null;
     room.winnerPlayerId = null;
     room.status = "WAITING";
     for (const p of room.activePlayers) {
@@ -687,7 +782,6 @@ registerRoomHandlers.leaveCurrentRoom = leaveCurrentRoom;
 registerRoomHandlers.generateRoomCode = generateRoomCode;
 registerRoomHandlers.resolveDisplayName = resolveDisplayName;
 registerRoomHandlers.attachInactivityMonitor = attachInactivityMonitor;
-registerRoomHandlers.DEFAULT_RECONNECT_GRACE_MS = DEFAULT_RECONNECT_GRACE_MS;
 registerRoomHandlers.DEFAULT_INACTIVITY_TIMEOUT_MS =
   DEFAULT_INACTIVITY_TIMEOUT_MS;
 

@@ -6,6 +6,10 @@ const {
   submitPressureSolution,
   rerollPressurePuzzle,
 } = require("../../services/pressureEngine");
+const {
+  startBlitzMatch,
+  handleBlitzRematch,
+} = require("./blitzHandler");
 
 const DEFAULT_COUNTDOWN_MS = 0;
 
@@ -114,7 +118,10 @@ function registerPressureHandlers({
   activeRooms,
   socketToRoom,
   defaultCountdownMs = DEFAULT_COUNTDOWN_MS,
+  silentCutoffMs = undefined,
+  failsafeTimeoutMs = undefined,
   puzzleGenerator = undefined,
+  now = Date.now,
 }) {
   const handleStart = (payload = {}, ack) => {
     const fail = (error) => {
@@ -138,14 +145,12 @@ function registerPressureHandlers({
     const activePlayers = room.activePlayers;
     const connectedPlayers = room.connectedActivePlayers;
 
-    // Enforce mode rules by active player count (1-2: pressure/time-trial; 3+: blitz/time-trial)
+    // Enforce mode rules by active player count (1-2: pressure/blitz/time-trial; 3+: blitz/time-trial)
     if (!Room.isModeAllowedForPlayerCount(room.mode, activePlayers.length)) {
       const error =
         room.mode === "pressure"
           ? "Pressure mode is only available for 1-2 players."
-          : room.mode === "blitz"
-            ? "Blitz mode requires at least 3 players."
-            : "Current mode is not allowed for this player count.";
+          : "Current mode is not allowed for this player count.";
       return fail(error);
     }
 
@@ -190,9 +195,40 @@ function registerPressureHandlers({
       return;
     }
 
-    // Start blitz / time-trial room match state
+    if (room.mode === "blitz") {
+      const effectiveCountdownMs =
+        typeof payload?.countdownMs === "number" && payload.countdownMs >= 0
+          ? payload.countdownMs
+          : defaultCountdownMs;
+
+      const result = startBlitzMatch({
+        io,
+        room,
+        activeRooms,
+        puzzleCount: payload?.puzzleCount,
+        difficulty: payload?.difficulty,
+        countdownMs: effectiveCountdownMs,
+        silentCutoffMs,
+        failsafeTimeoutMs,
+        puzzleGenerator,
+        now,
+        emitRoomUpdated: true,
+      });
+
+      if (!result.ok) {
+        return fail(result.error);
+      }
+
+      if (typeof ack === "function") {
+        ack({ ok: true, room: result.room });
+      }
+      return;
+    }
+
+    // Start time-trial room match state
     room.clearCountdownTimer();
     room.pressureState = null;
+    room.blitzState = null;
     room.winnerPlayerId = null;
     for (const p of activePlayers) {
       p.resetForMatch();
@@ -374,14 +410,31 @@ function registerPressureHandlers({
     }
   });
 
-  // Play Again CTA: starts a fresh Pressure match once both connected players opt in
-  const handleRematch = (payload = {}, ack) => {
+  // Play Again CTA: starts a fresh match once connected players opt in
+  const handleRematch = (payload = {}, ack, { pressureOnly = false } = {}) => {
     const fail = (error) => {
       if (typeof ack === "function") ack({ ok: false, error });
     };
 
     const room = resolveRoom(activeRooms, socketToRoom, socket, payload?.roomId);
     if (!room) return fail("Room not found");
+
+    if (!pressureOnly && room.mode === "blitz") {
+      return handleBlitzRematch({
+        io,
+        socket,
+        activeRooms,
+        socketToRoom,
+        payload,
+        ack,
+        defaultCountdownMs,
+        silentCutoffMs,
+        failsafeTimeoutMs,
+        puzzleGenerator,
+        now,
+      });
+    }
+
     if (room.mode !== "pressure") {
       return fail("Room is not in Pressure mode");
     }
@@ -432,11 +485,14 @@ function registerPressureHandlers({
     }
   };
 
-  socket.on("pressure:rematch", handleRematch);
-  socket.on("rematch", handleRematch);
+  socket.on("pressure:rematch", (payload, ack) =>
+    handleRematch(payload, ack, { pressureOnly: true }),
+  );
+  socket.on("rematch", (payload, ack) =>
+    handleRematch(payload, ack, { pressureOnly: false }),
+  );
 }
 
 registerPressureHandlers.startPressureMatch = startPressureMatch;
-registerPressureHandlers.DEFAULT_COUNTDOWN_MS = DEFAULT_COUNTDOWN_MS;
 
 module.exports = registerPressureHandlers;

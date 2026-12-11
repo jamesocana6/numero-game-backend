@@ -1,6 +1,7 @@
 const registerRoomHandlers = require("./roomHandler");
 const registerMatchmakingHandlers = require("./matchmakingHandler");
 const registerPressureHandlers = require("./pressureHandler");
+const registerBlitzHandlers = require("./blitzHandler");
 const { socketAuthMiddleware } = require("../../middleware/socketAuth");
 
 // Shared in-memory multiplayer state across all connected sockets
@@ -50,6 +51,12 @@ module.exports = function initializeSockets(io) {
       unmatchedPlayers,
     });
     registerPressureHandlers({
+      io,
+      socket,
+      activeRooms,
+      socketToRoom,
+    });
+    registerBlitzHandlers({
       io,
       socket,
       activeRooms,

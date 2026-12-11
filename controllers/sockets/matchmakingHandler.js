@@ -1,5 +1,6 @@
 const Room = require("../../models/Room.js");
 const { startPressureMatch } = require("./pressureHandler");
+const { startBlitzMatch } = require("./blitzHandler");
 const {
   generateRoomCode,
   resolveDisplayName,
@@ -103,7 +104,10 @@ function registerMatchmakingHandlers({
   unmatchedPlayers,
   inactivityTimeoutMs = DEFAULT_INACTIVITY_TIMEOUT_MS,
   defaultCountdownMs = 0,
+  silentCutoffMs = undefined,
+  failsafeTimeoutMs = undefined,
   puzzleGenerator = undefined,
+  now = Date.now,
 }) {
   // Enters Quick Play matchmaking for the requested mode (defaults to "blitz")
   socket.on("quickMatch", (payload = {}, ack) => {
@@ -200,7 +204,7 @@ function registerMatchmakingHandlers({
     );
     room.addPlayer(socket.id, displayName, socket.data.userId, playerId);
 
-    // Emit matchFound first so both clients enter the room, then deal Pressure starting boards
+    // Emit matchFound first so both clients enter the room, then deal starting boards
     let publicState = room.toPublicState();
     if (mode === "pressure") {
       const started = startPressureMatch({
@@ -209,6 +213,22 @@ function registerMatchmakingHandlers({
         activeRooms,
         countdownMs: defaultCountdownMs,
         puzzleGenerator,
+        emitMatchFound: true,
+        emitRoomUpdated: true,
+      });
+      if (started.ok) {
+        publicState = started.room;
+      }
+    } else if (mode === "blitz") {
+      const started = startBlitzMatch({
+        io,
+        room,
+        activeRooms,
+        countdownMs: defaultCountdownMs,
+        silentCutoffMs,
+        failsafeTimeoutMs,
+        puzzleGenerator,
+        now,
         emitMatchFound: true,
         emitRoomUpdated: true,
       });
