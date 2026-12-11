@@ -515,6 +515,14 @@ describe("Pressure Socket.IO integration: 1v1, rematch, countdown, reconnect, fo
       const joined = await s2.send("joinRoom", { roomId });
       assert.equal(joined.ok, true);
 
+      // Cannot start until all connected active players are ready
+      const notReadyStart = await s1.send("startGame", { roomId });
+      assert.equal(notReadyStart.ok, false);
+      assert.match(notReadyStart.error, /ready/i);
+
+      await s1.send("playerReady", { ready: true });
+      await s2.send("playerReady", { ready: true });
+
       // Host starts Pressure match
       const started = await s1.send("startGame", { roomId });
       assert.equal(started.ok, true);

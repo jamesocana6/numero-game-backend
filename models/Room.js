@@ -5,12 +5,35 @@ const {
   sanitizePointsToWin,
 } = require("../services/pressureEngine");
 
-const MAX_PLAYERS = 2;
+const DEFAULT_MAX_PLAYERS = 8;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const DEFAULT_MODE = "pressure";
 const ALLOWED_MODES = new Set(["blitz", "time-trial", "pressure"]);
 const DEFAULT_DURATION_SECONDS = 60;
 const ALLOWED_DURATION_SECONDS = new Set([60, 90, 120]);
+
+/**
+ * Returns the allowed game modes for a given active player count in private rooms:
+ * - 1-2 players: pressure or time-trial
+ * - 3+ players: blitz or time-trial
+ */
+function getAllowedModesForPlayerCount(playerCount) {
+  return playerCount >= 3 ? ["blitz", "time-trial"] : ["pressure", "time-trial"];
+}
+
+/**
+ * Returns the default game mode for a given active player count in private rooms.
+ */
+function getDefaultModeForPlayerCount(playerCount) {
+  return playerCount >= 3 ? "blitz" : "pressure";
+}
+
+/**
+ * Checks whether `mode` is allowed for the given active player count.
+ */
+function isModeAllowedForPlayerCount(mode, playerCount) {
+  return getAllowedModesForPlayerCount(playerCount).includes(mode);
+}
 
 /**
  * Validates `durationSeconds` against allowed values (60, 90, or 120), defaulting to 60.
@@ -54,7 +77,7 @@ class Room {
       difficulty = "m",
       pointsToWin = DEFAULT_POINTS_TO_WIN,
       durationSeconds = DEFAULT_DURATION_SECONDS,
-      maxPlayers = MAX_PLAYERS,
+      maxPlayers = DEFAULT_MAX_PLAYERS,
     } = {},
   ) {
     this.roomId = roomId;
@@ -64,7 +87,7 @@ class Room {
     this.pointsToWin = sanitizePointsToWin(pointsToWin); // 3 | 5 | 7 (default 5)
     this.scoreToWin = this.pointsToWin; // Synced alias for Blitz / Pressure clients
     this.durationSeconds = sanitizeDurationSeconds(durationSeconds); // 60 | 90 | 120 (default 60)
-    this.maxPlayers = maxPlayers; // Strictly 2 for 1v1 Pressure
+    this.maxPlayers = maxPlayers;
     this.hostPlayerId = null; // Persistent playerId of the room host
     this.status = "WAITING"; // 'WAITING' | 'COUNTDOWN' | 'ACTIVE' | 'FINISHED'
     this.players = {}; // Map of playerId -> Player
@@ -183,7 +206,40 @@ class Room {
 
   isFull() {
     if (this.maxPlayers == null) return false;
-    return this.activePlayers.length >= this.maxPlayers;
+    return this.playerCount >= this.maxPlayers;
+  }
+
+  /**
+   * Promotes any connected `observer` participants to `role: "player"` (`ready: false`)
+   * when returning a room to WAITING so they participate in the next match.
+   */
+  promoteConnectedObservers() {
+    const promoted = [];
+    for (const player of Object.values(this.players)) {
+      if (player.role === "observer" && player.connected) {
+        player.role = "player";
+        player.ready = false;
+        const existingWins = this.sessionScores[player.playerId] || 0;
+        player.sessionWins = existingWins;
+        this.sessionScores[player.playerId] = existingWins;
+        promoted.push(player);
+      }
+    }
+    return promoted;
+  }
+
+  /**
+   * Auto-switches room mode across the 2 <-> 3+ active player threshold if the
+   * current mode is no longer allowed, keeping `time-trial` unchanged.
+   * Returns true if `this.mode` changed.
+   */
+  reconcileModeForPlayerCount() {
+    const count = this.activePlayers.length;
+    if (isModeAllowedForPlayerCount(this.mode, count)) {
+      return false;
+    }
+    this.mode = getDefaultModeForPlayerCount(count);
+    return true;
   }
 
   isHeadToHead() {
@@ -273,6 +329,7 @@ class Room {
       pointsToWin: this.pointsToWin,
       scoreToWin: this.scoreToWin,
       durationSeconds: this.durationSeconds,
+      maxPlayers: this.maxPlayers,
       startsAt: this.pressureState?.startsAt || null,
       playerOrder: this.pressureState ? [...this.pressureState.playerOrder] : [],
       hostPlayerId: this.hostPlayerId,
@@ -359,8 +416,12 @@ class Room {
 Room.normalizeMode = normalizeMode;
 Room.ALLOWED_MODES = Array.from(ALLOWED_MODES);
 Room.DEFAULT_MODE = DEFAULT_MODE;
+Room.DEFAULT_MAX_PLAYERS = DEFAULT_MAX_PLAYERS;
 Room.ALLOWED_DURATION_SECONDS = Array.from(ALLOWED_DURATION_SECONDS);
 Room.DEFAULT_DURATION_SECONDS = DEFAULT_DURATION_SECONDS;
 Room.sanitizeDurationSeconds = sanitizeDurationSeconds;
+Room.getAllowedModesForPlayerCount = getAllowedModesForPlayerCount;
+Room.getDefaultModeForPlayerCount = getDefaultModeForPlayerCount;
+Room.isModeAllowedForPlayerCount = isModeAllowedForPlayerCount;
 
 module.exports = Room;

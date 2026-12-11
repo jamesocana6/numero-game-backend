@@ -1,3 +1,4 @@
+const Room = require("../../models/Room");
 const {
   initPressureMatch,
   unlockPressureMatch,
@@ -122,9 +123,6 @@ function registerPressureHandlers({
 
     const room = resolveRoom(activeRooms, socketToRoom, socket, payload?.roomId);
     if (!room) return fail("Room not found");
-    if (room.mode !== "pressure") {
-      return fail("Room is not in Pressure mode");
-    }
 
     const player = room.getPlayer(socket.data.playerId);
     if (!player) return fail("Player is not in this room");
@@ -137,28 +135,75 @@ function registerPressureHandlers({
       return fail("Game has already started");
     }
 
-    const effectiveCountdownMs =
-      typeof payload?.countdownMs === "number" && payload.countdownMs >= 0
-        ? payload.countdownMs
-        : defaultCountdownMs;
+    const activePlayers = room.activePlayers;
+    const connectedPlayers = room.connectedActivePlayers;
 
-    const result = startPressureMatch({
-      io,
-      room,
-      activeRooms,
-      pointsToWin: payload?.pointsToWin,
-      difficulty: payload?.difficulty,
-      countdownMs: effectiveCountdownMs,
-      puzzleGenerator,
-      emitRoomUpdated: true,
-    });
-
-    if (!result.ok) {
-      return fail(result.error);
+    // Enforce mode rules by active player count (1-2: pressure/time-trial; 3+: blitz/time-trial)
+    if (!Room.isModeAllowedForPlayerCount(room.mode, activePlayers.length)) {
+      const error =
+        room.mode === "pressure"
+          ? "Pressure mode is only available for 1-2 players."
+          : room.mode === "blitz"
+            ? "Blitz mode requires at least 3 players."
+            : "Current mode is not allowed for this player count.";
+      return fail(error);
     }
 
+    // Enforce connected player count (=== 2 for pressure, >= 2 for blitz and time-trial)
+    if (room.mode === "pressure") {
+      if (activePlayers.length !== 2 || connectedPlayers.length !== 2) {
+        return fail("Pressure mode requires strictly 2 connected players (1v1)");
+      }
+    } else if (connectedPlayers.length < 2) {
+      return fail("At least 2 connected players are required to start");
+    }
+
+    // Require all connected active players to be ready before starting
+    if (!connectedPlayers.every((p) => p.ready)) {
+      return fail("All connected players must be ready to start.");
+    }
+
+    if (room.mode === "pressure") {
+      const effectiveCountdownMs =
+        typeof payload?.countdownMs === "number" && payload.countdownMs >= 0
+          ? payload.countdownMs
+          : defaultCountdownMs;
+
+      const result = startPressureMatch({
+        io,
+        room,
+        activeRooms,
+        pointsToWin: payload?.pointsToWin,
+        difficulty: payload?.difficulty,
+        countdownMs: effectiveCountdownMs,
+        puzzleGenerator,
+        emitRoomUpdated: true,
+      });
+
+      if (!result.ok) {
+        return fail(result.error);
+      }
+
+      if (typeof ack === "function") {
+        ack({ ok: true, room: result.room });
+      }
+      return;
+    }
+
+    // Start blitz / time-trial room match state
+    room.clearCountdownTimer();
+    room.pressureState = null;
+    room.winnerPlayerId = null;
+    for (const p of activePlayers) {
+      p.resetForMatch();
+    }
+    room.status = "ACTIVE";
+    room.touchActivity();
+
+    const publicState = room.toPublicState();
+    io.to(room.roomId).emit("roomUpdated", publicState);
     if (typeof ack === "function") {
-      ack({ ok: true, room: result.room });
+      ack({ ok: true, room: publicState });
     }
   };
 
@@ -310,6 +355,10 @@ function registerPressureHandlers({
 
     const player = room.getPlayer(socket.data.playerId);
     if (!player) return fail("Player is not in this room");
+
+    if (player.role === "observer") {
+      return fail("Observers cannot ready up");
+    }
 
     if (room.status !== "WAITING") {
       return fail("Match is not in waiting state");

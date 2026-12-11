@@ -92,7 +92,7 @@ function createHarness() {
 }
 
 describe("updateRoomSettings socket handler", () => {
-  it("rejects missing rooms, non-host callers, non-WAITING rooms, and non-private rooms", async () => {
+  it("rejects missing rooms, non-host callers, and non-WAITING rooms while allowing WAITING quick play rooms", async () => {
     const harness = createHarness();
     try {
       const host = harness.connectClient("s1", "p1", "Host");
@@ -105,7 +105,7 @@ describe("updateRoomSettings socket handler", () => {
       });
       assert.deepEqual(missing, { ok: false, error: "Room not found." });
 
-      // Create private room and add guest
+      // Create room and add guest
       const created = await host.send("createRoom", {
         mode: "pressure",
         difficulty: "m",
@@ -144,16 +144,14 @@ describe("updateRoomSettings socket handler", () => {
         error: "Settings can only be changed while waiting.",
       });
 
-      // Cannot update a non-private (1v1 quickmatch) room even if WAITING
+      // Quick play room returned to WAITING is treated identically and CAN update settings
       room.status = "WAITING";
       room.type = "1v1";
       const quickRoomAttempt = await host.send("updateRoomSettings", {
         difficulty: "e",
       });
-      assert.deepEqual(quickRoomAttempt, {
-        ok: false,
-        error: "Settings can only be changed while waiting.",
-      });
+      assert.equal(quickRoomAttempt.ok, true);
+      assert.equal(quickRoomAttempt.room.difficulty, "e");
     } finally {
       harness.cleanup();
     }
@@ -194,19 +192,18 @@ describe("updateRoomSettings socket handler", () => {
       const beforeActivity = room.lastActivityAt;
       guest.received.length = 0;
 
-      // Update to blitz + hard ("hard" -> "h") + pointsToWin = 7
-      const blitzRes = await host.send("updateRoomSettings", {
-        mode: "blitz",
+      // Update to time-trial + hard ("hard" -> "h") + durationSeconds = 90 (allowed for 2 players)
+      const ttRes = await host.send("updateRoomSettings", {
+        mode: "time-trial",
         difficulty: "hard",
-        pointsToWin: 7,
+        durationSeconds: 90,
       });
-      assert.equal(blitzRes.ok, true);
-      assert.equal(blitzRes.room.mode, "blitz");
-      assert.equal(blitzRes.room.difficulty, "h");
-      assert.equal(blitzRes.room.pointsToWin, 7);
-      assert.equal(blitzRes.room.scoreToWin, 7);
-      assert.equal(blitzRes.room.matchesPlayed, 1);
-      assert.deepEqual(blitzRes.room.sessionScores, { p1: 1, p2: 0 });
+      assert.equal(ttRes.ok, true);
+      assert.equal(ttRes.room.mode, "time-trial");
+      assert.equal(ttRes.room.difficulty, "h");
+      assert.equal(ttRes.room.durationSeconds, 90);
+      assert.equal(ttRes.room.matchesPlayed, 1);
+      assert.deepEqual(ttRes.room.sessionScores, { p1: 1, p2: 0 });
       assert.equal(room.getPlayer("p1").ready, false);
       assert.equal(room.getPlayer("p2").ready, false);
       assert.ok(room.lastActivityAt >= beforeActivity);
@@ -214,25 +211,45 @@ describe("updateRoomSettings socket handler", () => {
       // Guest received roomUpdated broadcast immediately
       const guestUpdate = guest.received.find((e) => e.event === "roomUpdated");
       assert.ok(guestUpdate);
-      assert.equal(guestUpdate.payload.mode, "blitz");
+      assert.equal(guestUpdate.payload.mode, "time-trial");
       assert.equal(guestUpdate.payload.difficulty, "h");
-      assert.equal(guestUpdate.payload.pointsToWin, 7);
+      assert.equal(guestUpdate.payload.durationSeconds, 90);
 
-      // Re-ready players, then switch to time-trial with durationSeconds = 90 & difficulty = "easy"
+      // Blitz is rejected with only 2 players
+      const blitz2p = await host.send("updateRoomSettings", {
+        mode: "blitz",
+        pointsToWin: 7,
+      });
+      assert.equal(blitz2p.ok, false);
+      assert.match(blitz2p.error, /3 players/i);
+
+      // Add a 3rd player -> now blitz + pointsToWin = 7 is allowed, while pressure is rejected
+      const guest2 = harness.connectClient("s3", "p3", "Guest2");
+      await guest2.send("joinRoom", { roomId });
       await host.send("playerReady", { ready: true });
       await guest.send("playerReady", { ready: true });
-      const ttRes = await host.send("updateRoomSettings", {
-        mode: "time-trial",
-        difficulty: "easy",
-        durationSeconds: 90,
+      await guest2.send("playerReady", { ready: true });
+
+      const pressure3p = await host.send("updateRoomSettings", {
+        mode: "pressure",
       });
-      assert.equal(ttRes.ok, true);
-      assert.equal(ttRes.room.mode, "time-trial");
-      assert.equal(ttRes.room.difficulty, "e");
-      assert.equal(ttRes.room.durationSeconds, 90);
+      assert.equal(pressure3p.ok, false);
+      assert.match(pressure3p.error, /1-2 players/i);
+
+      const blitzRes = await host.send("updateRoomSettings", {
+        mode: "blitz",
+        difficulty: "easy",
+        pointsToWin: 7,
+      });
+      assert.equal(blitzRes.ok, true);
+      assert.equal(blitzRes.room.mode, "blitz");
+      assert.equal(blitzRes.room.difficulty, "e");
+      assert.equal(blitzRes.room.pointsToWin, 7);
+      assert.equal(blitzRes.room.scoreToWin, 7);
       assert.equal(room.getPlayer("p1").ready, false);
       assert.equal(room.getPlayer("p2").ready, false);
-      assert.deepEqual(ttRes.room.sessionScores, { p1: 1, p2: 0 });
+      assert.equal(room.getPlayer("p3").ready, false);
+      assert.deepEqual(blitzRes.room.sessionScores, { p1: 1, p2: 0, p3: 0 });
     } finally {
       harness.cleanup();
     }
