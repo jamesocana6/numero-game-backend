@@ -1,6 +1,9 @@
 const {
+  SILENT_CUTOFF_PLAYER_THRESHOLD,
   DEFAULT_SILENT_CUTOFF_MS,
+  DEFAULT_STALL_CUTOFF_MS,
   getFailsafeTimeoutMs,
+  clearPlayerStallTimer,
   clearBlitzTimers,
   areAllConnectedPlayersFinished,
   initBlitzMatch,
@@ -9,6 +12,7 @@ const {
   endBlitzRound,
   submitBlitzSolution,
   markBlitzPlayerDisconnected,
+  markBlitzPlayerStalled,
 } = require("../../services/blitzEngine");
 
 const DEFAULT_COUNTDOWN_MS = 0;
@@ -99,9 +103,86 @@ function scheduleSilentCutoffTimer({
 }
 
 /**
+ * Schedules a fresh per-player 60-second stall timeout (ONLY when startingPlayerCount <= 8).
+ * Resets on every valid solve; marks the player DNF if they stall out and ends the round
+ * once all active players are `finished || dnf`.
+ */
+function schedulePlayerStallTimer({
+  io,
+  room,
+  activeRooms = null,
+  playerId,
+  stallCutoffMs = DEFAULT_STALL_CUTOFF_MS,
+  now = Date.now,
+}) {
+  const state = room?.blitzState;
+  if (!state || room.status !== "ACTIVE") return;
+  if (state.startingPlayerCount > SILENT_CUTOFF_PLAYER_THRESHOLD) return;
+
+  clearPlayerStallTimer(room, playerId);
+
+  const entry = state.players[playerId];
+  if (!entry || entry.finished || entry.dnf) return;
+
+  const effectiveStallMs =
+    typeof stallCutoffMs === "number" && stallCutoffMs > 0
+      ? stallCutoffMs
+      : DEFAULT_STALL_CUTOFF_MS;
+
+  const timerId = setTimeout(() => {
+    state.stallTimers.delete(playerId);
+    if (activeRooms && activeRooms.get(room.roomId) !== room) return;
+    if (room.blitzState !== state || room.status !== "ACTIVE") return;
+
+    const { updated, progress, gameOverPayload } = markBlitzPlayerStalled(
+      room,
+      playerId,
+      { now },
+    );
+
+    if (updated && progress) {
+      io.to(room.roomId).emit("blitz:progress", progress);
+    }
+    if (gameOverPayload) {
+      emitBlitzGameOver({ io, room, gameOverPayload });
+    } else if (updated) {
+      io.to(room.roomId).emit("roomUpdated", room.toPublicState());
+    }
+  }, effectiveStallMs);
+
+  state.stallTimers.set(playerId, timerId);
+}
+
+/**
+ * Arms per-player stall timers for all active unfinished players when a <= 8-player round unlocks.
+ */
+function scheduleAllStallTimers({
+  io,
+  room,
+  activeRooms = null,
+  stallCutoffMs = DEFAULT_STALL_CUTOFF_MS,
+  now = Date.now,
+}) {
+  const state = room?.blitzState;
+  if (!state || room.status !== "ACTIVE") return;
+  if (state.startingPlayerCount > SILENT_CUTOFF_PLAYER_THRESHOLD) return;
+
+  for (const playerId of state.playerOrder) {
+    schedulePlayerStallTimer({
+      io,
+      room,
+      activeRooms,
+      playerId,
+      stallCutoffMs,
+      now,
+    });
+  }
+}
+
+/**
  * Starts a single flat Blitz race on `room` for 2+ connected active players.
  * Generates one shared puzzle queue at fixed difficulty, deals puzzle 0 to every
- * participant, optionally enforces a brief countdown lock, and arms the failsafe timer.
+ * participant, optionally enforces a brief countdown lock, and arms the failsafe & stall timers.
  */
 function startBlitzMatch({
   io,
@@ -111,6 +192,7 @@ function startBlitzMatch({
   difficulty = undefined,
   countdownMs = DEFAULT_COUNTDOWN_MS,
   silentCutoffMs = DEFAULT_SILENT_CUTOFF_MS,
+  stallCutoffMs = DEFAULT_STALL_CUTOFF_MS,
   failsafeTimeoutMs = undefined,
   puzzleGenerator = undefined,
   now = Date.now,
@@ -148,6 +230,7 @@ function startBlitzMatch({
   // Internal runtime timer options (never serialized to clients)
   room.blitzState._runtimeConfig = {
     silentCutoffMs,
+    stallCutoffMs,
     failsafeTimeoutMs,
     now,
   };
@@ -184,6 +267,13 @@ function startBlitzMatch({
       failsafeTimeoutMs,
       now,
     });
+    scheduleAllStallTimers({
+      io,
+      room,
+      activeRooms,
+      stallCutoffMs,
+      now,
+    });
   } else if (room.status === "COUNTDOWN" && countdownMs > 0) {
     room.countdownTimerId = setTimeout(() => {
       room.countdownTimerId = null;
@@ -213,6 +303,13 @@ function startBlitzMatch({
         room,
         activeRooms,
         failsafeTimeoutMs,
+        now,
+      });
+      scheduleAllStallTimers({
+        io,
+        room,
+        activeRooms,
+        stallCutoffMs,
         now,
       });
     }, countdownMs);
@@ -264,6 +361,7 @@ function handleBlitzRematch({
   ack,
   defaultCountdownMs = DEFAULT_COUNTDOWN_MS,
   silentCutoffMs = DEFAULT_SILENT_CUTOFF_MS,
+  stallCutoffMs = DEFAULT_STALL_CUTOFF_MS,
   failsafeTimeoutMs = undefined,
   puzzleGenerator = undefined,
   now = Date.now,
@@ -311,6 +409,10 @@ function handleBlitzRematch({
         runtimeConfig.silentCutoffMs !== undefined
           ? runtimeConfig.silentCutoffMs
           : silentCutoffMs,
+      stallCutoffMs:
+        runtimeConfig.stallCutoffMs !== undefined
+          ? runtimeConfig.stallCutoffMs
+          : stallCutoffMs,
       failsafeTimeoutMs:
         runtimeConfig.failsafeTimeoutMs !== undefined
           ? runtimeConfig.failsafeTimeoutMs
@@ -348,6 +450,7 @@ function registerBlitzHandlers({
   socketToRoom,
   defaultCountdownMs = DEFAULT_COUNTDOWN_MS,
   silentCutoffMs = DEFAULT_SILENT_CUTOFF_MS,
+  stallCutoffMs = DEFAULT_STALL_CUTOFF_MS,
   failsafeTimeoutMs = undefined,
   puzzleGenerator = undefined,
   now = Date.now,
@@ -393,6 +496,7 @@ function registerBlitzHandlers({
       difficulty: payload?.difficulty,
       countdownMs: effectiveCountdownMs,
       silentCutoffMs,
+      stallCutoffMs,
       failsafeTimeoutMs,
       puzzleGenerator,
       now,
@@ -432,6 +536,10 @@ function registerBlitzHandlers({
       runtimeConfig.silentCutoffMs !== undefined
         ? runtimeConfig.silentCutoffMs
         : silentCutoffMs;
+    const runtimeStallCutoffMs =
+      runtimeConfig.stallCutoffMs !== undefined
+        ? runtimeConfig.stallCutoffMs
+        : stallCutoffMs;
 
     const result = submitBlitzSolution(
       room,
@@ -441,6 +549,19 @@ function registerBlitzHandlers({
     );
     if (!result.ok) {
       return fail(result.error);
+    }
+
+    // Clear this player's existing stall timer; reschedule a fresh 60s timer only if still racing
+    clearPlayerStallTimer(room, player.playerId);
+    if (!result.gameOver && !result.finished) {
+      schedulePlayerStallTimer({
+        io,
+        room,
+        activeRooms,
+        playerId: player.playerId,
+        stallCutoffMs: runtimeStallCutoffMs,
+        now: runtimeNow,
+      });
     }
 
     // Broadcast lightweight live progress update to the entire room
@@ -525,6 +646,7 @@ function registerBlitzHandlers({
       ack,
       defaultCountdownMs,
       silentCutoffMs,
+      stallCutoffMs,
       failsafeTimeoutMs,
       puzzleGenerator,
       now,

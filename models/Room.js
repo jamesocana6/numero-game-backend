@@ -11,7 +11,7 @@ const {
 } = require("../services/blitzEngine");
 const { clearTimeTrialTimers } = require("../services/timeTrialEngine");
 
-const DEFAULT_MAX_PLAYERS = 8;
+const DEFAULT_MAX_PLAYERS = 16;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const DEFAULT_MODE = "pressure";
 const ALLOWED_MODES = new Set(["blitz", "time-trial", "pressure"]);
@@ -97,7 +97,11 @@ class Room {
     this.scoreToWin = this.pointsToWin; // Synced alias for Pressure clients
     this.puzzleCount = sanitizePuzzleCount(puzzleCount); // 5 | 10 | 15 (default 10)
     this.durationSeconds = sanitizeDurationSeconds(durationSeconds); // 60 | 90 | 120 (default 60)
-    this.maxPlayers = maxPlayers;
+    const parsedMaxPlayers = Number(maxPlayers);
+    this.maxPlayers =
+      Number.isInteger(parsedMaxPlayers) && parsedMaxPlayers >= 2
+        ? Math.min(parsedMaxPlayers, DEFAULT_MAX_PLAYERS)
+        : DEFAULT_MAX_PLAYERS;
     this.hostPlayerId = null; // Persistent playerId of the room host
     this.status = "WAITING"; // 'WAITING' | 'COUNTDOWN' | 'ACTIVE' | 'FINISHED'
     this.players = {}; // Map of playerId -> Player

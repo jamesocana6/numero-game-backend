@@ -140,17 +140,18 @@ function createHarness() {
 }
 
 describe("Private group rooms (2+ players), observers, and mode threshold rules", () => {
-  it("allows up to 8 players in both private and quick play rooms (including joining quick play by room code)", async () => {
+  it("allows up to 16 players in both private and quick play rooms (including joining quick play by room code)", async () => {
     const harness = createHarness();
     try {
-      // Private room allows 8 participants, rejects 9th
+      // Private room allows 16 participants, rejects 17th
       const host = harness.connectClient("s1", "p1", "P1");
       const created = await host.send("createRoom", { mode: "pressure" });
       assert.equal(created.ok, true);
+      assert.equal(created.room.maxPlayers, 16);
       assert.equal(created.room.maxPlayers, Room.DEFAULT_MAX_PLAYERS);
 
       const roomId = created.room.roomId;
-      for (let i = 2; i <= 8; i++) {
+      for (let i = 2; i <= 16; i++) {
         const client = harness.connectClient(`s${i}`, `p${i}`, `P${i}`);
         const joinRes = await client.send("joinRoom", { roomId });
         assert.equal(joinRes.ok, true);
@@ -160,10 +161,10 @@ describe("Private group rooms (2+ players), observers, and mode threshold rules"
         assert.equal(joinedPlayer.role, "player");
       }
 
-      const ninth = harness.connectClient("s9", "p9", "P9");
-      const ninthRes = await ninth.send("joinRoom", { roomId });
-      assert.equal(ninthRes.ok, false);
-      assert.match(ninthRes.error, /full/i);
+      const seventeenth = harness.connectClient("s17", "p17", "P17");
+      const seventeenthRes = await seventeenth.send("joinRoom", { roomId });
+      assert.equal(seventeenthRes.ok, false);
+      assert.match(seventeenthRes.error, /full/i);
 
       // Quick Play room behaves identically: others with the room code can join as observers mid-match
       const q1 = harness.connectClient("qs1", "qp1", "QP1");

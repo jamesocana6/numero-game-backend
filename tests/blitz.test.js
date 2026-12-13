@@ -56,6 +56,7 @@ const INVALID_STEPS = [{ leftIndex: 0, rightIndex: 2, op: "+" }]; // 2 + 4 = 6 !
 function createBlitzHarness({
   defaultCountdownMs = 0,
   silentCutoffMs = 80,
+  stallCutoffMs = undefined,
   failsafeTimeoutMs = 5000,
   puzzleGenerator = createDeterministicPuzzleGenerator(),
   now = Date.now,
@@ -148,6 +149,7 @@ function createBlitzHarness({
       inactivityTimeoutMs: 60000,
       defaultCountdownMs,
       silentCutoffMs,
+      stallCutoffMs,
       failsafeTimeoutMs,
       puzzleGenerator,
       now,
@@ -159,6 +161,7 @@ function createBlitzHarness({
       socketToRoom,
       defaultCountdownMs,
       silentCutoffMs,
+      stallCutoffMs,
       failsafeTimeoutMs,
       puzzleGenerator,
       now,
@@ -170,6 +173,7 @@ function createBlitzHarness({
       socketToRoom,
       defaultCountdownMs,
       silentCutoffMs,
+      stallCutoffMs,
       failsafeTimeoutMs,
       puzzleGenerator,
       now,
@@ -811,6 +815,182 @@ describe("Blitz silent cutoff, lobby sizes, disconnect handling, and Socket.IO f
       assert.equal(room.blitzState.players.p1.puzzlesSolved, 0);
       assert.equal(room.blitzState.players.p2.puzzlesSolved, 0);
       assert.deepEqual(room.getSessionScoresSnapshot(), { p1: 1, p2: 0 });
+    } finally {
+      harness.cleanup();
+    }
+  });
+});
+
+describe("Blitz per-player 60s stall cutoff (<= 8 players only)", () => {
+  it("does NOT arm stall timers for > 8 players (keeps 30s post-finish cutoff only)", async () => {
+    const harness = createBlitzHarness({
+      silentCutoffMs: 120,
+      stallCutoffMs: 50,
+      failsafeTimeoutMs: 5000,
+    });
+
+    try {
+      const { room } = await harness.createStartedBlitzRoom({
+        playerCount: 9,
+        puzzleCount: 5,
+      });
+
+      assert.equal(room.blitzState.stallTimers.size, 0);
+
+      // Waiting past stallCutoffMs MUST NOT mark anyone DNF in a 9-player lobby
+      await sleep(80);
+      assert.equal(room.status, "ACTIVE");
+      assert.equal(
+        Object.values(room.blitzState.players).every((p) => !p.dnf),
+        true,
+      );
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("arms stall timers only when round unlocks to ACTIVE (not during COUNTDOWN), resets on valid solves, and ends round when all players are finished || dnf", async () => {
+    const harness = createBlitzHarness({
+      defaultCountdownMs: 60,
+      stallCutoffMs: 90,
+      failsafeTimeoutMs: 5000,
+    });
+
+    try {
+      const { room, clients } = await harness.createStartedBlitzRoom({
+        playerCount: 3,
+        puzzleCount: 5,
+      });
+      const [p1, p2, p3] = clients;
+
+      // During COUNTDOWN: zero stall timers armed
+      assert.equal(room.status, "COUNTDOWN");
+      assert.equal(room.blitzState.stallTimers.size, 0);
+
+      // Wait for countdown unlock -> ACTIVE
+      await sleep(75);
+      assert.equal(room.status, "ACTIVE");
+      assert.equal(room.blitzState.stallTimers.size, 3);
+
+      // p1 solves 1 puzzle at +45ms (resets p1's 90ms timer) and p2 solves 1 puzzle; p3 stalls!
+      await sleep(45);
+      await harness.solvePuzzlesForClient(p1, room, 1);
+      await harness.solvePuzzlesForClient(p2, room, 1);
+
+      // At +65ms after those solves (~110ms after unlock): p3's stall timer MUST have fired,
+      // while p1 and p2 are still alive because their timers reset!
+      await sleep(65);
+      assert.equal(room.status, "ACTIVE");
+      assert.equal(room.blitzState.players.p3.dnf, true);
+      assert.equal(room.blitzState.players.p3.finished, false);
+      assert.equal(room.blitzState.players.p3.completionTimeMs, null);
+      assert.equal(room.blitzState.stallTimers.has("p3"), false);
+
+      // Verify blitz:progress was emitted with dnf: true for p3
+      const p3StallProgress = p1.received.find(
+        (e) =>
+          e.event === "blitz:progress" &&
+          e.payload.playerId === "p3" &&
+          e.payload.dnf === true,
+      );
+      assert.ok(p3StallProgress);
+      assert.equal(p3StallProgress.payload.finished, false);
+      assert.equal(p3StallProgress.payload.completionTimeMs, null);
+
+      // p1 finishes all remaining 4 puzzles -> p1's stall timer is cleared; p2 still has a timer
+      await harness.solvePuzzlesForClient(p1, room, 4);
+      assert.equal(room.blitzState.players.p1.finished, true);
+      assert.equal(room.blitzState.stallTimers.has("p1"), false);
+      assert.equal(room.blitzState.stallTimers.has("p2"), true);
+      assert.equal(room.status, "ACTIVE");
+
+      // Now p2 stalls out -> all active players are now finished || dnf -> emits blitz:gameOver!
+      await sleep(110);
+      assert.equal(room.status, "FINISHED");
+      assert.equal(room.blitzState.stallTimers.size, 0);
+      assert.equal(room.blitzState.players.p2.dnf, true);
+
+      const gameOver = p1.received.find((e) => e.event === "blitz:gameOver");
+      assert.ok(gameOver);
+      assert.equal(gameOver.payload.reason, "stall_cutoff");
+      assert.equal(gameOver.payload.winnerPlayerId, "p1");
+      assert.deepEqual(
+        gameOver.payload.standings.map((s) => ({
+          id: s.playerId,
+          finished: s.finished,
+          dnf: s.dnf,
+        })),
+        [
+          { id: "p1", finished: true, dnf: false },
+          { id: "p2", finished: false, dnf: true },
+          { id: "p3", finished: false, dnf: true },
+        ],
+      );
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("cleans up stall timers on disconnect, blitz:gameOver, switchMode, room close, and rematch with no stale firing", async () => {
+    const harness = createBlitzHarness({
+      stallCutoffMs: 80,
+      failsafeTimeoutMs: 5000,
+    });
+
+    try {
+      const { roomId, room, clients } = await harness.createStartedBlitzRoom({
+        playerCount: 3,
+        puzzleCount: 5,
+      });
+      const [p1, p2, p3] = clients;
+      assert.equal(room.blitzState.stallTimers.size, 3);
+
+      // p3 disconnects -> p3's stall timer cleared immediately (20ms grace expires before room-close check)
+      p3.disconnect(20);
+      assert.equal(room.blitzState.stallTimers.has("p3"), false);
+      assert.equal(room.blitzState.stallTimers.size, 2);
+
+      // p1 & p2 both finish quickly -> blitz:gameOver clears all stall timers
+      await harness.solvePuzzlesForClient(p1, room, 5);
+      await harness.solvePuzzlesForClient(p2, room, 5);
+      assert.equal(room.status, "FINISHED");
+      assert.equal(room.blitzState.stallTimers.size, 0);
+
+      // Start rematch immediately -> wait 50ms (past when round-1 timers would have fired, before round-2's 80ms)
+      await p1.send("blitz:rematch", {});
+      const rematchRes = await p2.send("blitz:rematch", {});
+      assert.equal(rematchRes.ok, true);
+      assert.equal(rematchRes.started, true);
+      assert.equal(room.status, "ACTIVE");
+      assert.equal(room.blitzState.stallTimers.size, 2);
+
+      // Keep both players alive past round-1's original expiry window by solving once
+      await sleep(50);
+      await harness.solvePuzzlesForClient(p1, room, 1);
+      await harness.solvePuzzlesForClient(p2, room, 1);
+      assert.equal(room.blitzState.players.p1.dnf, false);
+      assert.equal(room.blitzState.players.p2.dnf, false);
+
+      // Finish round 2, then host calls switchMode -> blitzState cleared, 0 stall timers
+      await harness.solvePuzzlesForClient(p1, room, 4);
+      await harness.solvePuzzlesForClient(p2, room, 4);
+      assert.equal(room.status, "FINISHED");
+
+      const backToLobby = await p1.send("switchMode", { roomId });
+      assert.equal(backToLobby.ok, true);
+      assert.equal(room.blitzState, null);
+
+      // Start a 3rd match and have everyone leave (room close) -> timers cleared cleanly
+      await p1.send("playerReady", { ready: true });
+      await p2.send("playerReady", { ready: true });
+      await p1.send("startGame", { roomId });
+      const closingBlitzState = room.blitzState;
+      assert.equal(closingBlitzState.stallTimers.size, 2);
+
+      await p1.send("leaveRoom", {});
+      await p2.send("leaveRoom", {});
+      assert.equal(closingBlitzState.stallTimers.size, 0);
+      assert.equal(harness.activeRooms.has(roomId), false);
     } finally {
       harness.cleanup();
     }

@@ -1,4 +1,5 @@
 const crypto = require("node:crypto");
+const Filter = require("bad-words");
 const Room = require("../../models/Room.js");
 const { normalizeDifficulty } = require("../../services/solutionValidator");
 const {
@@ -42,6 +43,8 @@ const ALLOWED_DURATION_SET = new Set(Room.ALLOWED_DURATION_SECONDS);
 
 const DEFAULT_RECONNECT_GRACE_MS = 15 * 1000; // 15 seconds for page refresh / brief drop
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes of no room activity
+const MAX_USERNAME_LENGTH = 24;
+const profanityFilter = new Filter();
 
 /**
  * Generates a unique, cryptographically random 6-character room code
@@ -128,15 +131,15 @@ function parsePuzzleCountStrict(rawValue) {
 }
 
 /**
- * Sanitizes optional `maxPlayers` on room creation, defaulting to `Room.DEFAULT_MAX_PLAYERS`.
- * Allows `null` (unlimited) or any integer >= 2 (for large group/classroom Blitz lobbies).
+ * Sanitizes optional `maxPlayers` on room creation, defaulting to and capped at `Room.DEFAULT_MAX_PLAYERS` (16).
  */
 function sanitizeMaxPlayers(rawValue) {
-  if (rawValue === undefined) return Room.DEFAULT_MAX_PLAYERS;
-  if (rawValue === null) return null;
+  if (rawValue === undefined || rawValue === null) {
+    return Room.DEFAULT_MAX_PLAYERS;
+  }
   const parsed = Number(rawValue);
   if (Number.isInteger(parsed) && parsed >= 2) {
-    return parsed;
+    return Math.min(parsed, Room.DEFAULT_MAX_PLAYERS);
   }
   return Room.DEFAULT_MAX_PLAYERS;
 }
@@ -148,9 +151,34 @@ function sanitizeMaxPlayers(rawValue) {
 function resolveDisplayName(socket, rawUsername) {
   if (socket.data?.username) return socket.data.username;
   if (typeof rawUsername === "string" && rawUsername.trim()) {
-    return rawUsername.trim().slice(0, 24);
+    return rawUsername.trim().slice(0, MAX_USERNAME_LENGTH);
   }
   return "Player";
+}
+
+/**
+ * Validates and sanitizes an explicit guest username update request.
+ * Returns `{ ok: true, username }` or `{ ok: false, error }`.
+ */
+function validateGuestUsername(rawUsername) {
+  if (typeof rawUsername !== "string") {
+    return { ok: false, error: "Username is required." };
+  }
+  const trimmed = rawUsername.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Username cannot be empty." };
+  }
+  if (trimmed.length > MAX_USERNAME_LENGTH) {
+    return {
+      ok: false,
+      error: `Username must be ${MAX_USERNAME_LENGTH} characters or fewer.`,
+    };
+  }
+  const compact = trimmed.replace(/\s/g, "");
+  if (profanityFilter.isProfane(trimmed) || profanityFilter.isProfane(compact)) {
+    return { ok: false, error: "Please choose a different username." };
+  }
+  return { ok: true, username: trimmed };
 }
 
 /**
@@ -786,6 +814,55 @@ function registerRoomHandlers({
     io.to(room.roomId).emit("roomUpdated", publicState);
     if (typeof ack === "function") {
       ack({ ok: true, room: publicState });
+    }
+  });
+
+  // Allows a guest player in a room to update their display name and broadcasts roomUpdated
+  socket.on("updateUsername", (payload = {}, ack) => {
+    const fail = (error) => {
+      if (typeof ack === "function") ack({ ok: false, error });
+    };
+
+    const currentRoomId =
+      normalizeRoomId(payload?.roomId) || socketToRoom.get(socket.id);
+    if (!currentRoomId) return fail("Room not found.");
+
+    const room = activeRooms.get(currentRoomId);
+    if (!room) return fail("Room not found.");
+
+    const player = room.getPlayer(socket.data.playerId);
+    if (!player) return fail("Player is not in this room.");
+
+    if (player.userId || socket.data?.userId) {
+      return fail("Signed-in accounts cannot change their username in a room.");
+    }
+
+    const validation = validateGuestUsername(payload?.username);
+    if (!validation.ok) {
+      return fail(validation.error);
+    }
+
+    const nextUsername = validation.username;
+    player.username = nextUsername;
+
+    if (room.blitzState?.players?.[player.playerId]) {
+      room.blitzState.players[player.playerId].username = nextUsername;
+    }
+    if (room.timeTrialState?.players?.[player.playerId]) {
+      room.timeTrialState.players[player.playerId].username = nextUsername;
+    }
+
+    room.touchActivity();
+
+    const publicState = room.toPublicState();
+    io.to(room.roomId).emit("roomUpdated", publicState);
+    if (typeof ack === "function") {
+      ack({
+        ok: true,
+        username: nextUsername,
+        player: player.toPublicState(),
+        room: publicState,
+      });
     }
   });
 

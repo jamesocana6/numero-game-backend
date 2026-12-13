@@ -12,6 +12,7 @@ const DEFAULT_PUZZLE_COUNT = 10;
 const ALLOWED_PUZZLE_COUNTS = new Set([5, 10, 15]);
 const SILENT_CUTOFF_PLAYER_THRESHOLD = 8;
 const DEFAULT_SILENT_CUTOFF_MS = 30 * 1000; // 30 seconds (silent, > 8 players only)
+const DEFAULT_STALL_CUTOFF_MS = 60 * 1000; // 60 seconds per-player stall cutoff (<= 8 players only)
 
 // Generous hard failsafe timeouts by puzzle count so an AFK lobby can never hang indefinitely
 const FAILSAFE_TIMEOUT_BY_PUZZLE_COUNT = {
@@ -54,7 +55,20 @@ function getPuzzleId(puzzle) {
 }
 
 /**
- * Clears all active Blitz timers (30s silent cutoff & hard failsafe) on a room.
+ * Clears a single player's pending per-player stall timeout (if any).
+ */
+function clearPlayerStallTimer(room, playerId) {
+  const stallTimers = room?.blitzState?.stallTimers;
+  if (!stallTimers) return;
+  const timerId = stallTimers.get(playerId);
+  if (timerId) {
+    clearTimeout(timerId);
+    stallTimers.delete(playerId);
+  }
+}
+
+/**
+ * Clears all active Blitz timers (30s silent cutoff, per-player stall timers, & hard failsafe) on a room.
  */
 function clearBlitzTimers(room) {
   const state = room?.blitzState;
@@ -67,6 +81,12 @@ function clearBlitzTimers(room) {
   if (state.failsafeTimerId) {
     clearTimeout(state.failsafeTimerId);
     state.failsafeTimerId = null;
+  }
+  if (state.stallTimers) {
+    for (const timerId of state.stallTimers.values()) {
+      clearTimeout(timerId);
+    }
+    state.stallTimers.clear();
   }
 }
 
@@ -267,6 +287,7 @@ function initBlitzMatch(
     cutoffTriggered: false,
     cutoffTimerId: null,
     failsafeTimerId: null,
+    stallTimers: new Map(),
     playerOrder,
     players: playerStates,
   };
@@ -513,6 +534,7 @@ function markBlitzPlayerDisconnected(room, playerId, { now = Date.now } = {}) {
   }
 
   const state = room.blitzState;
+  clearPlayerStallTimer(room, playerId);
   const entry = state.players[playerId];
   if (!entry) {
     return { updated: false, gameOverPayload: null, progress: null };
@@ -546,15 +568,55 @@ function markBlitzPlayerDisconnected(room, playerId, { now = Date.now } = {}) {
   return { updated, progress, gameOverPayload };
 }
 
+/**
+ * Marks an unfinished player as `dnf = true` when their 60s per-player stall timer expires,
+ * and ends the round if all active players are now `finished || dnf`.
+ */
+function markBlitzPlayerStalled(room, playerId, { now = Date.now } = {}) {
+  if (!room || room.status !== "ACTIVE" || !room.blitzState) {
+    return { updated: false, progress: null, gameOverPayload: null };
+  }
+
+  const state = room.blitzState;
+  clearPlayerStallTimer(room, playerId);
+  const entry = state.players[playerId];
+  if (!entry || entry.finished || entry.dnf) {
+    return { updated: false, progress: null, gameOverPayload: null };
+  }
+
+  entry.dnf = true;
+  entry.completionTimeMs = null;
+
+  const progress = {
+    roomId: room.roomId,
+    playerId: entry.playerId,
+    username: entry.username,
+    puzzlesSolved: entry.puzzlesSolved,
+    puzzleCount: state.puzzleCount,
+    finished: false,
+    completionTimeMs: null,
+    dnf: true,
+  };
+
+  let gameOverPayload = null;
+  if (areAllConnectedPlayersFinished(room)) {
+    gameOverPayload = endBlitzRound(room, { reason: "stall_cutoff", now });
+  }
+
+  return { updated: true, progress, gameOverPayload };
+}
+
 module.exports = {
   DEFAULT_PUZZLE_COUNT,
   ALLOWED_PUZZLE_COUNTS,
   SILENT_CUTOFF_PLAYER_THRESHOLD,
   DEFAULT_SILENT_CUTOFF_MS,
+  DEFAULT_STALL_CUTOFF_MS,
   FAILSAFE_TIMEOUT_BY_PUZZLE_COUNT,
   sanitizePuzzleCount,
   getFailsafeTimeoutMs,
   getPuzzleId,
+  clearPlayerStallTimer,
   clearBlitzTimers,
   areAllConnectedPlayersFinished,
   buildBlitzProgressList,
@@ -565,4 +627,5 @@ module.exports = {
   endBlitzRound,
   submitBlitzSolution,
   markBlitzPlayerDisconnected,
+  markBlitzPlayerStalled,
 };

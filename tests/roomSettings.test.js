@@ -308,3 +308,116 @@ describe("updateRoomSettings socket handler", () => {
     }
   });
 });
+
+describe("updateUsername socket handler", () => {
+  it("updates guest username, returns ack with room & player, and broadcasts roomUpdated", async () => {
+    const harness = createHarness();
+    try {
+      const host = harness.connectClient("s1", "p1", null);
+      const guest = harness.connectClient("s2", "p2", null);
+
+      const created = await host.send("createRoom", {
+        mode: "blitz",
+        username: "GuestOne",
+      });
+      const roomId = created.room.roomId;
+      await guest.send("joinRoom", { roomId, username: "GuestTwo" });
+      await guest.send("playerReady", { ready: true });
+
+      host.received.length = 0;
+
+      const res = await guest.send("updateUsername", {
+        roomId,
+        username: "  SpeedSolver  ",
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.username, "SpeedSolver");
+      assert.equal(res.player.username, "SpeedSolver");
+      assert.equal(res.player.ready, true);
+      assert.equal(
+        res.room.players.find((p) => p.playerId === "p2").username,
+        "SpeedSolver",
+      );
+
+      // Host receives roomUpdated with the new username
+      const updateEvent = host.received.find((e) => e.event === "roomUpdated");
+      assert.ok(updateEvent);
+      assert.equal(
+        updateEvent.payload.players.find((p) => p.playerId === "p2").username,
+        "SpeedSolver",
+      );
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("rejects missing room, non-members, invalid/profane names, and signed-in accounts without mutating state", async () => {
+    const harness = createHarness();
+    try {
+      const host = harness.connectClient("s1", "p1", null);
+      const outsider = harness.connectClient("s2", "p2", null);
+      const authed = harness.connectClient("s3", "p3", "VerifiedUser");
+      authed.data.userId = "mongo-user-123";
+
+      const missing = await host.send("updateUsername", {
+        roomId: "NOPE99",
+        username: "NewName",
+      });
+      assert.deepEqual(missing, { ok: false, error: "Room not found." });
+
+      const created = await host.send("createRoom", {
+        mode: "pressure",
+        username: "OriginalGuest",
+      });
+      const roomId = created.room.roomId;
+      await authed.send("joinRoom", { roomId });
+
+      // Outsider not in room
+      const outsiderRes = await outsider.send("updateUsername", {
+        roomId,
+        username: "Sneaky",
+      });
+      assert.equal(outsiderRes.ok, false);
+      assert.match(outsiderRes.error, /not in this room/i);
+
+      // Empty / whitespace username
+      const emptyRes = await host.send("updateUsername", {
+        roomId,
+        username: "   ",
+      });
+      assert.equal(emptyRes.ok, false);
+      assert.match(emptyRes.error, /empty/i);
+
+      // Over 24 characters
+      const tooLongRes = await host.send("updateUsername", {
+        roomId,
+        username: "a".repeat(25),
+      });
+      assert.equal(tooLongRes.ok, false);
+      assert.match(tooLongRes.error, /24 characters/i);
+
+      // Profane username
+      const profaneRes = await host.send("updateUsername", {
+        roomId,
+        username: "asshole",
+      });
+      assert.equal(profaneRes.ok, false);
+      assert.match(profaneRes.error, /different username/i);
+
+      // Signed-in account cannot change username in room
+      const authedRes = await authed.send("updateUsername", {
+        roomId,
+        username: "FakeGuest",
+      });
+      assert.equal(authedRes.ok, false);
+      assert.match(authedRes.error, /signed-in/i);
+
+      // Both names remained unchanged
+      const room = harness.activeRooms.get(roomId);
+      assert.equal(room.getPlayer("p1").username, "OriginalGuest");
+      assert.equal(room.getPlayer("p3").username, "VerifiedUser");
+    } finally {
+      harness.cleanup();
+    }
+  });
+});
