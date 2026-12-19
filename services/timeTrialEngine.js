@@ -78,34 +78,38 @@ function buildTimeTrialStandings(room) {
 
   const sessionScores = room.getSessionScoresSnapshot();
 
-  return Object.values(state.players)
-    .sort((a, b) => {
-      const scoreDiff = b.score - a.score;
-      if (scoreDiff !== 0) return scoreDiff;
+  const sorted = Object.values(state.players).sort((a, b) => {
+    const scoreDiff = b.score - a.score;
+    if (scoreDiff !== 0) return scoreDiff;
 
-      const aSolvedAt = a.lastSolvedAt ?? Infinity;
-      const bSolvedAt = b.lastSolvedAt ?? Infinity;
-      if (aSolvedAt !== bSolvedAt) return aSolvedAt - bSolvedAt;
+    const aSolvedAt = a.lastSolvedAt ?? Infinity;
+    const bSolvedAt = b.lastSolvedAt ?? Infinity;
+    if (aSolvedAt !== bSolvedAt) return aSolvedAt - bSolvedAt;
 
-      return (orderIndex.get(a.playerId) ?? 0) - (orderIndex.get(b.playerId) ?? 0);
-    })
-    .map((entry, idx) => {
-      const roomPlayer = room.getPlayer(entry.playerId);
-      const wins =
-        sessionScores[entry.playerId] ??
-        room.sessionScores[entry.playerId] ??
-        roomPlayer?.sessionWins ??
-        0;
-      return {
-        rank: idx + 1,
-        playerId: entry.playerId,
-        username: entry.username,
-        score: entry.score,
-        lastSolvedAt: entry.lastSolvedAt,
-        sessionWins: wins,
-        connected: Boolean(roomPlayer && roomPlayer.connected),
-      };
-    });
+    return (orderIndex.get(a.playerId) ?? 0) - (orderIndex.get(b.playerId) ?? 0);
+  });
+
+  let rank = 1;
+  return sorted.map((entry, idx) => {
+    if (idx > 0 && entry.score !== sorted[idx - 1].score) {
+      rank = idx + 1;
+    }
+    const roomPlayer = room.getPlayer(entry.playerId);
+    const wins =
+      sessionScores[entry.playerId] ??
+      room.sessionScores[entry.playerId] ??
+      roomPlayer?.sessionWins ??
+      0;
+    return {
+      rank,
+      playerId: entry.playerId,
+      username: entry.username,
+      score: entry.score,
+      lastSolvedAt: entry.lastSolvedAt,
+      sessionWins: wins,
+      connected: Boolean(roomPlayer && roomPlayer.connected),
+    };
+  });
 }
 
 /**
@@ -194,11 +198,14 @@ function initTimeTrialMatch(
 ) {
   const players = room.activePlayers;
   const connectedPlayers = room.connectedActivePlayers;
+  const minPlayers = room.getMinPlayersToStart();
 
-  if (players.length < 2 || connectedPlayers.length < 2) {
+  if (players.length < minPlayers || connectedPlayers.length < minPlayers) {
     return {
       ok: false,
-      error: "Time Trial mode requires at least 2 connected players",
+      error: room.hostSpectates
+        ? "At least 1 connected player is required to start"
+        : "Time Trial mode requires at least 2 connected players",
     };
   }
 
@@ -330,14 +337,22 @@ function getPlayerTimeTrialState(room, playerId) {
  * 3. Determines winner or Tie (no session win awarded on tie).
  * 4. Updates persistent room session scores and builds the `timeTrial:gameOver` payload.
  */
-function endTimeTrialRound(room, { reason = "timeout", now = Date.now } = {}) {
-  if (!room || room.status !== "ACTIVE" || !room.timeTrialState) {
+function endTimeTrialRound(
+  room,
+  { reason = "timeout", now = Date.now, allowCountdown = false } = {},
+) {
+  if (
+    !room ||
+    !room.timeTrialState ||
+    (room.status !== "ACTIVE" && !(allowCountdown && room.status === "COUNTDOWN"))
+  ) {
     return null;
   }
 
   const state = room.timeTrialState;
   clearTimeTrialTimers(room);
   room.clearCountdownTimer();
+  state.startsAt = null;
   room.status = "FINISHED";
 
   const preStandings = buildTimeTrialStandings(room);
@@ -352,6 +367,7 @@ function endTimeTrialRound(room, { reason = "timeout", now = Date.now } = {}) {
   room.recordMatchResult(winnerPlayerId);
 
   for (const entry of Object.values(state.players)) {
+    if (room.isSpectatingHost && room.isSpectatingHost(entry.playerId)) continue;
     if (!(entry.playerId in room.sessionScores)) {
       room.sessionScores[entry.playerId] = 0;
     }
@@ -360,6 +376,14 @@ function endTimeTrialRound(room, { reason = "timeout", now = Date.now } = {}) {
   const standings = buildTimeTrialStandings(room);
   const { scores } = buildTimeTrialScoresSnapshot(room);
   const sessionScores = room.getSessionScoresSnapshot();
+  const eventLeaderboard =
+    typeof room.recordEventRoundResults === "function"
+      ? room.recordEventRoundResults({
+          standings,
+          winnerPlayerId,
+          isTie,
+        })
+      : [];
 
   // Head-to-head session score map for 1v1 lobbies (null for 3+ player lobbies)
   let headToHead = null;
@@ -383,10 +407,12 @@ function endTimeTrialRound(room, { reason = "timeout", now = Date.now } = {}) {
     winnerUsername: winner ? winner.username : null,
     tiedPlayerIds,
     scores,
+    podium: standings.slice(0, 3),
     standings,
     headToHead,
     sessionScores,
     sessionWins: sessionScores,
+    eventLeaderboard,
     matchesPlayed: room.matchesPlayed,
   };
 }
@@ -513,6 +539,38 @@ async function submitTimeTrialSolution(
   };
 }
 
+/**
+ * Removes a kicked player from an active/countdown Time Trial round and ends the
+ * round cleanly if 0 active participants remain.
+ */
+function removeTimeTrialPlayer(room, playerId, { now = Date.now } = {}) {
+  if (!room || !room.timeTrialState) {
+    return { removed: false, gameOverPayload: null };
+  }
+  if (room.status !== "ACTIVE" && room.status !== "COUNTDOWN") {
+    return { removed: false, gameOverPayload: null };
+  }
+
+  const state = room.timeTrialState;
+  if (!state.players[playerId]) {
+    return { removed: false, gameOverPayload: null };
+  }
+
+  delete state.players[playerId];
+  state.playerOrder = state.playerOrder.filter((id) => id !== playerId);
+
+  let gameOverPayload = null;
+  if (Object.keys(state.players).length === 0) {
+    gameOverPayload = endTimeTrialRound(room, {
+      reason: "all_left",
+      now,
+      allowCountdown: true,
+    });
+  }
+
+  return { removed: true, gameOverPayload };
+}
+
 module.exports = {
   ROUND_DURATION_MS,
   INITIAL_BATCH_SIZE,
@@ -527,4 +585,5 @@ module.exports = {
   getPlayerTimeTrialState,
   endTimeTrialRound,
   submitTimeTrialSolution,
+  removeTimeTrialPlayer,
 };

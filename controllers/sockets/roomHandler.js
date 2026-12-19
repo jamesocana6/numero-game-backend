@@ -18,18 +18,20 @@ const {
   clearTimeTrialTimers,
   getPlayerTimeTrialState,
 } = require("../../services/timeTrialEngine");
-const { handleBlitzPlayerDisconnect } = require("./blitzHandler");
+const { parseModeStrict, resolveRoom } = require("./socketUtils");
+const {
+  handleBlitzPlayerDisconnect,
+  handleBlitzPlayerKick,
+  endBlitzRoundEarly,
+} = require("./blitzHandler");
+const {
+  handleTimeTrialPlayerKick,
+  endTimeTrialRoundEarly,
+} = require("./timeTrialHandler");
 
 // Excludes visually ambiguous characters (0/O, 1/I/L) for easier code sharing
 const ROOM_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const ROOM_CODE_LENGTH = 6;
-const STRICT_MODE_MAP = new Map([
-  ["pressure", "pressure"],
-  ["blitz", "blitz"],
-  ["time-trial", "time-trial"],
-  ["timetrial", "time-trial"],
-  ["time_trial", "time-trial"],
-]);
 const STRICT_DIFFICULTY_MAP = new Map([
   ["e", "e"],
   ["easy", "e"],
@@ -80,15 +82,6 @@ function sanitizeDifficulty(rawDifficulty) {
 }
 
 /**
- * Strictly parses an explicit mode string; returns canonical mode or null if unsupported.
- */
-function parseModeStrict(rawMode) {
-  if (typeof rawMode !== "string") return null;
-  const cleaned = rawMode.trim().toLowerCase().replace(/[\s_]+/g, "-");
-  return STRICT_MODE_MAP.get(cleaned) || null;
-}
-
-/**
  * Strictly parses an explicit difficulty string; returns `"e" | "m" | "h"` or null if unsupported.
  */
 function parseDifficultyStrict(rawDifficulty) {
@@ -131,17 +124,18 @@ function parsePuzzleCountStrict(rawValue) {
 }
 
 /**
- * Sanitizes optional `maxPlayers` on room creation, defaulting to and capped at `Room.DEFAULT_MAX_PLAYERS` (16).
+ * Sanitizes optional `maxPlayers` on room creation, capping at `Room.CLASSROOM_MAX_PLAYERS` (120).
+ * Returns `undefined` when omitted so `Room` picks the appropriate default for the mode.
  */
 function sanitizeMaxPlayers(rawValue) {
   if (rawValue === undefined || rawValue === null) {
-    return Room.DEFAULT_MAX_PLAYERS;
+    return undefined;
   }
   const parsed = Number(rawValue);
   if (Number.isInteger(parsed) && parsed >= 2) {
-    return Math.min(parsed, Room.DEFAULT_MAX_PLAYERS);
+    return Math.min(parsed, Room.CLASSROOM_MAX_PLAYERS);
   }
-  return Room.DEFAULT_MAX_PLAYERS;
+  return undefined;
 }
 
 /**
@@ -209,13 +203,17 @@ function attachInactivityMonitor({
 }
 
 /**
- * Returns a human-readable validation error if `mode` is disallowed for `playerCount`,
- * or null if allowed.
+ * Returns a human-readable validation error if `mode` is disallowed for `playerCount`
+ * and `hostSpectates`, or null if allowed.
  */
-function getDisallowedModeError(mode, playerCount) {
-  if (Room.isModeAllowedForPlayerCount(mode, playerCount)) return null;
+function getDisallowedModeError(mode, playerCount, hostSpectates = false) {
+  if (Room.isModeAllowedForPlayerCount(mode, playerCount, hostSpectates)) {
+    return null;
+  }
   if (mode === "pressure") {
-    return "Pressure mode is only available for 1-2 players.";
+    return hostSpectates
+      ? "Pressure mode is not available when host spectates."
+      : "Pressure mode is only available for 1-2 players.";
   }
   return "Unsupported game mode for current player count.";
 }
@@ -404,6 +402,7 @@ function registerRoomHandlers({
       puzzleCount,
       durationSeconds,
       maxPlayers,
+      hostSpectates: rawHostSpectates,
     } = payload || {};
 
     clearQuickMatchEntry();
@@ -417,7 +416,11 @@ function registerRoomHandlers({
       reason: "leave",
     });
 
-    const mode = Room.normalizeMode(rawMode);
+    const hostSpectates = Boolean(rawHostSpectates);
+    let mode = Room.normalizeMode(rawMode);
+    if (hostSpectates && mode === "pressure") {
+      mode = "blitz";
+    }
     const roomId = generateRoomCode(activeRooms);
     const room = new Room(roomId, {
       type: "private",
@@ -427,6 +430,7 @@ function registerRoomHandlers({
       puzzleCount: sanitizePuzzleCount(puzzleCount),
       durationSeconds: Room.sanitizeDurationSeconds(durationSeconds),
       maxPlayers: sanitizeMaxPlayers(maxPlayers),
+      hostSpectates,
     });
 
     activeRooms.set(roomId, room);
@@ -487,7 +491,11 @@ function registerRoomHandlers({
       }
 
       room.reattachPlayer(existingPlayer.playerId, socket.id);
-      if (room.status === "WAITING" && existingPlayer.role === "observer") {
+      if (
+        room.status === "WAITING" &&
+        existingPlayer.role === "observer" &&
+        !room.isSpectatingHost(existingPlayer.playerId)
+      ) {
         room.promoteConnectedObservers();
         if (room.reconcileModeForPlayerCount()) {
           resetAllReadyStates(room);
@@ -599,77 +607,96 @@ function registerRoomHandlers({
     }
   });
 
-  // Allows the host to change mode, difficulty, pointsToWin, or durationSeconds inside a WAITING private room
+  // Helper to resolve a room and enforce host ownership for host-only socket events
+  const resolveHostContext = (
+    payload,
+    {
+      notFoundError = "Room not found.",
+      notMemberError = null,
+      notHostError = "Only the host can perform this action.",
+    } = {},
+  ) => {
+    const room = resolveRoom(activeRooms, socketToRoom, socket, payload?.roomId);
+    if (!room) return { ok: false, error: notFoundError };
+    const player = room.getPlayer(socket.data.playerId);
+    if (!player) return { ok: false, error: notMemberError || notHostError };
+    if (room.hostPlayerId !== player.playerId) {
+      return { ok: false, error: notHostError };
+    }
+    return { ok: true, room, player };
+  };
+
+  // Allows the host to change mode, difficulty, pointsToWin, puzzleCount, durationSeconds, or hostSpectates
   socket.on("updateRoomSettings", (payload = {}, ack) => {
     const fail = (error) => {
       if (typeof ack === "function") ack({ ok: false, error });
     };
 
-    const currentRoomId =
-      normalizeRoomId(payload?.roomId) || socketToRoom.get(socket.id);
-    if (!currentRoomId) return fail("Room not found.");
-
-    const room = activeRooms.get(currentRoomId);
-    if (!room) return fail("Room not found.");
-
-    const player = room.getPlayer(socket.data.playerId);
-    if (!player || room.hostPlayerId !== player.playerId) {
-      return fail("Only the host can change room settings.");
-    }
+    const ctx = resolveHostContext(payload, {
+      notHostError: "Only the host can change room settings.",
+    });
+    if (!ctx.ok) return fail(ctx.error);
+    const { room } = ctx;
 
     if (room.status !== "WAITING") {
       return fail("Settings can only be changed while waiting.");
     }
 
-    // Validate mode (default to current room.mode when omitted) and enforce active player count rules
+    if (
+      payload?.hostSpectates !== undefined &&
+      typeof payload.hostSpectates !== "boolean"
+    ) {
+      return fail("Invalid hostSpectates value.");
+    }
+    const nextHostSpectates =
+      payload?.hostSpectates !== undefined
+        ? payload.hostSpectates
+        : room.hostSpectates;
+
     let nextMode = room.mode;
     if (payload?.mode !== undefined) {
       const parsedMode = parseModeStrict(payload.mode);
-      if (!parsedMode) {
-        return fail("Unsupported game mode.");
-      }
+      if (!parsedMode) return fail("Unsupported game mode.");
       nextMode = parsedMode;
     }
-
-    const modeError = getDisallowedModeError(nextMode, room.activePlayers.length);
-    if (modeError) {
-      return fail(modeError);
+    if (nextHostSpectates && nextMode === "pressure") {
+      nextMode = "blitz";
     }
 
-    // Validate difficulty (normalize aliases, reject unsupported values)
+    const effectiveActiveCount = room.previewActivePlayers({
+      hostSpectates: nextHostSpectates,
+    }).length;
+    const modeError = getDisallowedModeError(
+      nextMode,
+      effectiveActiveCount,
+      nextHostSpectates,
+    );
+    if (modeError) return fail(modeError);
+
     let nextDifficulty = room.difficulty;
     if (payload?.difficulty !== undefined) {
       const parsedDifficulty = parseDifficultyStrict(payload.difficulty);
-      if (!parsedDifficulty) {
-        return fail("Unsupported difficulty.");
-      }
+      if (!parsedDifficulty) return fail("Unsupported difficulty.");
       nextDifficulty = parsedDifficulty;
     }
 
-    // Validate mode-specific win/duration/puzzleCount settings
     let nextPointsToWin = room.pointsToWin;
     let nextPuzzleCount = room.puzzleCount;
     let nextDurationSeconds = room.durationSeconds;
 
     if (nextMode === "time-trial") {
       if (payload?.durationSeconds !== undefined) {
-        const parsedDuration = parseDurationSecondsStrict(
-          payload.durationSeconds,
-        );
-        if (parsedDuration === null) {
-          return fail("Unsupported durationSeconds.");
-        }
-        nextDurationSeconds = parsedDuration;
+        const parsed = parseDurationSecondsStrict(payload.durationSeconds);
+        if (parsed === null) return fail("Unsupported durationSeconds.");
+        nextDurationSeconds = parsed;
       } else {
         nextDurationSeconds = Room.sanitizeDurationSeconds(room.durationSeconds);
       }
     } else if (nextMode === "blitz") {
       if (payload?.puzzleCount !== undefined) {
-        const parsedCount = parsePuzzleCountStrict(payload.puzzleCount);
-        if (parsedCount === null) {
-          return fail("Unsupported puzzleCount.");
-        }
-        nextPuzzleCount = parsedCount;
+        const parsed = parsePuzzleCountStrict(payload.puzzleCount);
+        if (parsed === null) return fail("Unsupported puzzleCount.");
+        nextPuzzleCount = parsed;
       } else {
         nextPuzzleCount = sanitizePuzzleCount(room.puzzleCount);
       }
@@ -679,17 +706,16 @@ function registerRoomHandlers({
           ? payload.pointsToWin
           : payload?.scoreToWin;
       if (rawPoints !== undefined) {
-        const parsedPoints = parsePointsToWinStrict(rawPoints);
-        if (parsedPoints === null) {
-          return fail("Unsupported pointsToWin.");
-        }
-        nextPointsToWin = parsedPoints;
+        const parsed = parsePointsToWinStrict(rawPoints);
+        if (parsed === null) return fail("Unsupported pointsToWin.");
+        nextPointsToWin = parsed;
       } else {
         nextPointsToWin = sanitizePointsToWin(room.pointsToWin);
       }
     }
 
     const settingsChanged =
+      nextHostSpectates !== room.hostSpectates ||
       nextMode !== room.mode ||
       nextDifficulty !== room.difficulty ||
       (nextMode === "time-trial"
@@ -708,19 +734,16 @@ function registerRoomHandlers({
       room.pointsToWin = nextPointsToWin;
       room.scoreToWin = nextPointsToWin;
     }
+    room.setHostSpectates(nextHostSpectates);
 
-    // Reset ready states when any setting actually changed so players re-confirm under new rules
     if (settingsChanged) {
       resetAllReadyStates(room);
     }
 
     room.touchActivity();
-
     const publicState = room.toPublicState();
     io.to(room.roomId).emit("roomUpdated", publicState);
-    if (typeof ack === "function") {
-      ack({ ok: true, room: publicState });
-    }
+    if (typeof ack === "function") ack({ ok: true, room: publicState });
   });
 
   // Allows the host to return to WAITING lobby and/or switch mode between matches (promotes connected observers)
@@ -729,52 +752,57 @@ function registerRoomHandlers({
       if (typeof ack === "function") ack({ ok: false, error });
     };
 
-    const currentRoomId =
-      normalizeRoomId(payload?.roomId) || socketToRoom.get(socket.id);
-    if (!currentRoomId) return fail("Room not found");
-
-    const room = activeRooms.get(currentRoomId);
-    if (!room) return fail("Room not found");
-
-    const player = room.getPlayer(socket.data.playerId);
-    if (!player) return fail("Player is not in this room");
-
-    if (room.hostPlayerId !== player.playerId) {
-      return fail("Only the room host can switch modes");
-    }
+    const ctx = resolveHostContext(payload, {
+      notFoundError: "Room not found",
+      notMemberError: "Player is not in this room",
+      notHostError: "Only the room host can switch modes",
+    });
+    if (!ctx.ok) return fail(ctx.error);
+    const { room } = ctx;
 
     if (room.status === "ACTIVE" || room.status === "COUNTDOWN") {
       return fail("Cannot switch mode while a match is active");
     }
 
-    // Calculate post-promotion active player count before validating any explicit mode choice
-    const connectedObserversCount = Object.values(room.players).filter(
-      (p) => p.role === "observer" && p.connected,
-    ).length;
-    const nextActiveCount = room.activePlayers.length + connectedObserversCount;
+    if (
+      payload?.hostSpectates !== undefined &&
+      typeof payload.hostSpectates !== "boolean"
+    ) {
+      return fail("Invalid hostSpectates value.");
+    }
+    const nextHostSpectates =
+      payload?.hostSpectates !== undefined
+        ? payload.hostSpectates
+        : room.hostSpectates;
+
+    const nextActiveCount = room.previewActivePlayers({
+      hostSpectates: nextHostSpectates,
+      includeConnectedObservers: true,
+    }).length;
 
     let explicitMode = null;
     if (payload?.mode !== undefined) {
       explicitMode = parseModeStrict(payload.mode);
-      if (!explicitMode) {
-        return fail("Unsupported game mode.");
+      if (!explicitMode) return fail("Unsupported game mode.");
+      if (nextHostSpectates && explicitMode === "pressure") {
+        explicitMode = "blitz";
       }
-      const modeError = getDisallowedModeError(explicitMode, nextActiveCount);
-      if (modeError) {
-        return fail(modeError);
-      }
+      const modeError = getDisallowedModeError(
+        explicitMode,
+        nextActiveCount,
+        nextHostSpectates,
+      );
+      if (modeError) return fail(modeError);
     }
 
     let nextDifficulty = room.difficulty;
     if (payload?.difficulty !== undefined) {
       const parsedDifficulty = parseDifficultyStrict(payload.difficulty);
-      if (!parsedDifficulty) {
-        return fail("Unsupported difficulty.");
-      }
+      if (!parsedDifficulty) return fail("Unsupported difficulty.");
       nextDifficulty = parsedDifficulty;
     }
 
-    // Promote connected observers into active players (`ready: false`) for the next match
+    room.setHostSpectates(nextHostSpectates);
     room.promoteConnectedObservers();
 
     if (explicitMode) {
@@ -782,6 +810,7 @@ function registerRoomHandlers({
     } else {
       room.reconcileModeForPlayerCount();
     }
+    room.ensureClassroomCapacity();
     room.difficulty = nextDifficulty;
 
     if (payload?.pointsToWin !== undefined) {
@@ -812,9 +841,7 @@ function registerRoomHandlers({
 
     const publicState = room.toPublicState();
     io.to(room.roomId).emit("roomUpdated", publicState);
-    if (typeof ack === "function") {
-      ack({ ok: true, room: publicState });
-    }
+    if (typeof ack === "function") ack({ ok: true, room: publicState });
   });
 
   // Allows a guest player in a room to update their display name and broadcasts roomUpdated
@@ -823,11 +850,7 @@ function registerRoomHandlers({
       if (typeof ack === "function") ack({ ok: false, error });
     };
 
-    const currentRoomId =
-      normalizeRoomId(payload?.roomId) || socketToRoom.get(socket.id);
-    if (!currentRoomId) return fail("Room not found.");
-
-    const room = activeRooms.get(currentRoomId);
+    const room = resolveRoom(activeRooms, socketToRoom, socket, payload?.roomId);
     if (!room) return fail("Room not found.");
 
     const player = room.getPlayer(socket.data.playerId);
@@ -838,9 +861,7 @@ function registerRoomHandlers({
     }
 
     const validation = validateGuestUsername(payload?.username);
-    if (!validation.ok) {
-      return fail(validation.error);
-    }
+    if (!validation.ok) return fail(validation.error);
 
     const nextUsername = validation.username;
     player.username = nextUsername;
@@ -850,6 +871,9 @@ function registerRoomHandlers({
     }
     if (room.timeTrialState?.players?.[player.playerId]) {
       room.timeTrialState.players[player.playerId].username = nextUsername;
+    }
+    if (room.eventLeaderboardMap?.has(player.playerId)) {
+      room.eventLeaderboardMap.get(player.playerId).username = nextUsername;
     }
 
     room.touchActivity();
@@ -864,6 +888,121 @@ function registerRoomHandlers({
         room: publicState,
       });
     }
+  });
+
+  // Host-only: removes a target player from the room in any status (WAITING/COUNTDOWN/ACTIVE/FINISHED)
+  socket.on("kickPlayer", (payload = {}, ack) => {
+    const fail = (error) => {
+      if (typeof ack === "function") ack({ ok: false, error });
+    };
+
+    const ctx = resolveHostContext(payload, {
+      notHostError: "Only the host can kick players.",
+    });
+    if (!ctx.ok) return fail(ctx.error);
+    const { room } = ctx;
+
+    const targetPlayerId =
+      typeof payload?.targetPlayerId === "string"
+        ? payload.targetPlayerId.trim()
+        : "";
+    if (!targetPlayerId) return fail("Target playerId is required.");
+    if (targetPlayerId === room.hostPlayerId) {
+      return fail("Host cannot kick themselves.");
+    }
+
+    const targetPlayer = room.getPlayer(targetPlayerId);
+    if (!targetPlayer) return fail("Player not found in this room.");
+
+    const targetSocketId = targetPlayer.socketId;
+    if (targetSocketId) {
+      const targetSocket = io.sockets?.sockets?.get(targetSocketId);
+      if (targetSocket?.leave) {
+        targetSocket.leave(room.roomId);
+      } else {
+        io.in?.(targetSocketId)?.socketsLeave?.(room.roomId);
+      }
+      socketToRoom.delete(targetSocketId);
+    }
+
+    const removedPlayer = room.removePlayer(targetPlayerId);
+    const kickPayload = {
+      roomId: room.roomId,
+      targetPlayerId: removedPlayer.playerId,
+      username: removedPlayer.username,
+      message: "You were removed from the room by the host.",
+    };
+
+    if (targetSocketId) {
+      io.to(targetSocketId).emit("playerKicked", kickPayload);
+    }
+    io.to(room.roomId).emit("playerKicked", kickPayload);
+
+    let roundEndedEmittedRoomUpdate = false;
+    if (room.status === "COUNTDOWN" || room.status === "ACTIVE") {
+      if (room.mode === "blitz") {
+        roundEndedEmittedRoomUpdate = Boolean(
+          handleBlitzPlayerKick({ io, room, playerId: removedPlayer.playerId }),
+        );
+      } else if (room.mode === "time-trial") {
+        roundEndedEmittedRoomUpdate = Boolean(
+          handleTimeTrialPlayerKick({
+            io,
+            room,
+            playerId: removedPlayer.playerId,
+          }),
+        );
+      } else if (
+        room.mode === "pressure" &&
+        removedPlayer.role !== "observer" &&
+        room.isHeadToHead()
+      ) {
+        const forfeitPayload = forfeitPressureMatch(room, removedPlayer);
+        if (forfeitPayload) {
+          io.to(room.roomId).emit("pressure:gameOver", forfeitPayload);
+        }
+      }
+    } else if (room.status === "WAITING" && room.reconcileModeForPlayerCount()) {
+      resetAllReadyStates(room);
+    }
+
+    room.touchActivity();
+    const publicState = room.toPublicState();
+    if (!roundEndedEmittedRoomUpdate) {
+      io.to(room.roomId).emit("roomUpdated", publicState);
+    }
+    if (typeof ack === "function") ack({ ok: true, room: publicState });
+  });
+
+  // Host-only: immediately stops timers and finalizes a COUNTDOWN or ACTIVE Blitz/Time Trial round
+  socket.on("endRoundEarly", (payload = {}, ack) => {
+    const fail = (error) => {
+      if (typeof ack === "function") ack({ ok: false, error });
+    };
+
+    const ctx = resolveHostContext(payload, {
+      notHostError: "Only the host can end the round early.",
+    });
+    if (!ctx.ok) return fail(ctx.error);
+    const { room } = ctx;
+
+    if (room.mode !== "blitz" && room.mode !== "time-trial") {
+      return fail(
+        "Ending a round early is only supported in Blitz and Time Trial modes.",
+      );
+    }
+    if (room.status !== "COUNTDOWN" && room.status !== "ACTIVE") {
+      return fail("No active round to end.");
+    }
+
+    const gameOverPayload =
+      room.mode === "blitz"
+        ? endBlitzRoundEarly({ io, room })
+        : endTimeTrialRoundEarly({ io, room });
+    if (!gameOverPayload) return fail("Unable to end the round.");
+
+    room.touchActivity();
+    if (typeof ack === "function") ack({ ok: true });
   });
 
   // Explicitly removes the socket from its current room

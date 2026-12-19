@@ -1,4 +1,8 @@
-const Room = require("../../models/Room");
+const {
+  resolveRoom,
+  resolveCountdownMs,
+  prepareMatchStart,
+} = require("./socketUtils");
 const {
   initPressureMatch,
   unlockPressureMatch,
@@ -16,18 +20,6 @@ const {
 } = require("./timeTrialHandler");
 
 const DEFAULT_COUNTDOWN_MS = 0;
-
-/**
- * Resolves a room from either an explicit roomId payload or the socket's active mapping.
- */
-function resolveRoom(activeRooms, socketToRoom, socket, rawRoomId) {
-  const normalized =
-    typeof rawRoomId === "string" && rawRoomId.trim()
-      ? rawRoomId.trim().toUpperCase()
-      : socketToRoom.get(socket.id);
-  if (!normalized) return null;
-  return activeRooms.get(normalized) || null;
-}
 
 /**
  * Starts a strictly 1v1 Pressure match on `room`, deals independent initial puzzle queues
@@ -135,86 +127,37 @@ function registerPressureHandlers({
       if (typeof ack === "function") ack({ ok: false, error });
     };
 
-    const room = resolveRoom(activeRooms, socketToRoom, socket, payload?.roomId);
-    if (!room) return fail("Room not found");
+    const prep = prepareMatchStart({
+      activeRooms,
+      socketToRoom,
+      socket,
+      payload,
+    });
+    if (!prep.ok) return fail(prep.error);
 
-    const player = room.getPlayer(socket.data.playerId);
-    if (!player) return fail("Player is not in this room");
-
-    if (room.hostPlayerId !== player.playerId) {
-      return fail("Only the room host can start the game");
-    }
-
-    if (room.status !== "WAITING") {
-      return fail("Game has already started");
-    }
-
-    const activePlayers = room.activePlayers;
-    const connectedPlayers = room.connectedActivePlayers;
-
-    // Enforce mode rules by active player count (1-2: pressure/blitz/time-trial; 3+: blitz/time-trial)
-    if (!Room.isModeAllowedForPlayerCount(room.mode, activePlayers.length)) {
-      const error =
-        room.mode === "pressure"
-          ? "Pressure mode is only available for 1-2 players."
-          : "Current mode is not allowed for this player count.";
-      return fail(error);
-    }
-
-    // Enforce connected player count (=== 2 for pressure, >= 2 for blitz and time-trial)
-    if (room.mode === "pressure") {
-      if (activePlayers.length !== 2 || connectedPlayers.length !== 2) {
-        return fail("Pressure mode requires strictly 2 connected players (1v1)");
-      }
-    } else if (connectedPlayers.length < 2) {
-      return fail("At least 2 connected players are required to start");
-    }
-
-    // Require all connected active players to be ready before starting
-    if (!connectedPlayers.every((p) => p.ready)) {
-      return fail("All connected players must be ready to start.");
-    }
+    const { room } = prep;
+    const countdownMs = resolveCountdownMs(payload, defaultCountdownMs);
+    let result;
 
     if (room.mode === "pressure") {
-      const effectiveCountdownMs =
-        typeof payload?.countdownMs === "number" && payload.countdownMs >= 0
-          ? payload.countdownMs
-          : defaultCountdownMs;
-
-      const result = startPressureMatch({
+      result = startPressureMatch({
         io,
         room,
         activeRooms,
         pointsToWin: payload?.pointsToWin,
         difficulty: payload?.difficulty,
-        countdownMs: effectiveCountdownMs,
+        countdownMs,
         puzzleGenerator,
         emitRoomUpdated: true,
       });
-
-      if (!result.ok) {
-        return fail(result.error);
-      }
-
-      if (typeof ack === "function") {
-        ack({ ok: true, room: result.room });
-      }
-      return;
-    }
-
-    if (room.mode === "blitz") {
-      const effectiveCountdownMs =
-        typeof payload?.countdownMs === "number" && payload.countdownMs >= 0
-          ? payload.countdownMs
-          : defaultCountdownMs;
-
-      const result = startBlitzMatch({
+    } else if (room.mode === "blitz") {
+      result = startBlitzMatch({
         io,
         room,
         activeRooms,
         puzzleCount: payload?.puzzleCount,
         difficulty: payload?.difficulty,
-        countdownMs: effectiveCountdownMs,
+        countdownMs,
         silentCutoffMs,
         stallCutoffMs,
         failsafeTimeoutMs,
@@ -222,47 +165,28 @@ function registerPressureHandlers({
         now,
         emitRoomUpdated: true,
       });
-
-      if (!result.ok) {
-        return fail(result.error);
-      }
-
-      if (typeof ack === "function") {
-        ack({ ok: true, room: result.room });
-      }
-      return;
-    }
-
-    if (room.mode === "time-trial") {
-      const effectiveCountdownMs =
-        typeof payload?.countdownMs === "number" && payload.countdownMs >= 0
-          ? payload.countdownMs
-          : defaultCountdownMs;
-
-      const result = startTimeTrialMatch({
+    } else if (room.mode === "time-trial") {
+      result = startTimeTrialMatch({
         io,
         room,
         activeRooms,
         difficulty: payload?.difficulty,
-        durationMs: timeTrialDurationMs,
-        countdownMs: effectiveCountdownMs,
+        durationMs:
+          typeof timeTrialDurationMs === "number"
+            ? timeTrialDurationMs
+            : room.durationSeconds * 1000,
+        countdownMs,
         puzzleGenerator,
         puzzleBatchFetcher,
         now,
         emitRoomUpdated: true,
       });
-
-      if (!result.ok) {
-        return fail(result.error);
-      }
-
-      if (typeof ack === "function") {
-        ack({ ok: true, room: result.room });
-      }
-      return;
+    } else {
+      return fail("Unsupported game mode");
     }
 
-    return fail("Unsupported game mode");
+    if (!result.ok) return fail(result.error);
+    if (typeof ack === "function") ack({ ok: true, room: result.room });
   };
 
   socket.on("startGame", handleStart);
@@ -416,6 +340,10 @@ function registerPressureHandlers({
 
     if (player.role === "observer") {
       return fail("Observers cannot ready up");
+    }
+
+    if (room.isSpectatingHost(player.playerId)) {
+      return fail("Spectating host does not need to ready up");
     }
 
     if (room.status !== "WAITING") {
