@@ -178,7 +178,25 @@ function buildBlitzStandings(room) {
       return (orderIndex.get(a.playerId) ?? 0) - (orderIndex.get(b.playerId) ?? 0);
     });
 
-  return [...finishers, ...dnfs].map((entry, idx) => {
+  const combined = [...finishers, ...dnfs];
+  let rank = 1;
+  return combined.map((entry, idx) => {
+    if (idx > 0) {
+      const prev = combined[idx - 1];
+      const tiedFinishers =
+        prev.finished &&
+        entry.finished &&
+        prev.completionTimeMs !== null &&
+        prev.completionTimeMs === entry.completionTimeMs;
+      const tiedDnfs =
+        !prev.finished &&
+        !entry.finished &&
+        prev.puzzlesSolved === entry.puzzlesSolved &&
+        prev.lastSolvedAt === entry.lastSolvedAt;
+      if (!tiedFinishers && !tiedDnfs) {
+        rank = idx + 1;
+      }
+    }
     const roomPlayer = room.getPlayer(entry.playerId);
     const wins =
       sessionScores[entry.playerId] ??
@@ -186,7 +204,7 @@ function buildBlitzStandings(room) {
       roomPlayer?.sessionWins ??
       0;
     return {
-      rank: idx + 1,
+      rank,
       playerId: entry.playerId,
       username: entry.username,
       puzzlesSolved: entry.puzzlesSolved,
@@ -202,7 +220,8 @@ function buildBlitzStandings(room) {
 }
 
 /**
- * Initializes a single flat Blitz race on `room` for 2+ active players.
+ * Initializes a single flat Blitz race on `room` for 2+ active players
+ * (or 1+ active players when `room.hostSpectates === true`).
  * Generates one shared ordered array of `puzzleCount` puzzles at fixed `difficulty`.
  */
 function initBlitzMatch(
@@ -217,11 +236,14 @@ function initBlitzMatch(
 ) {
   const players = room.activePlayers;
   const connectedPlayers = room.connectedActivePlayers;
+  const minPlayers = room.getMinPlayersToStart();
 
-  if (players.length < 2 || connectedPlayers.length < 2) {
+  if (players.length < minPlayers || connectedPlayers.length < minPlayers) {
     return {
       ok: false,
-      error: "Blitz mode requires at least 2 connected players",
+      error: room.hostSpectates
+        ? "At least 1 connected player is required to start"
+        : "Blitz mode requires at least 2 connected players",
     };
   }
 
@@ -238,6 +260,7 @@ function initBlitzMatch(
   room.difficulty = effectiveDifficulty;
   room.winnerPlayerId = null;
   room.pressureState = null;
+  room.timeTrialState = null;
 
   for (const player of players) {
     player.resetForMatch();
@@ -363,14 +386,22 @@ function getPlayerBlitzState(room, playerId) {
  * 3. Ranks finishers by `completionTimeMs` asc, then DNFs by `puzzlesSolved` desc / `lastSolvedAt` asc.
  * 4. Increments `sessionWins` for the 1st-place finisher (if at least one player finished).
  */
-function endBlitzRound(room, { reason = "all_finished", now = Date.now } = {}) {
-  if (!room || room.status !== "ACTIVE" || !room.blitzState) {
+function endBlitzRound(
+  room,
+  { reason = "all_finished", now = Date.now, allowCountdown = false } = {},
+) {
+  if (
+    !room ||
+    !room.blitzState ||
+    (room.status !== "ACTIVE" && !(allowCountdown && room.status === "COUNTDOWN"))
+  ) {
     return null;
   }
 
   const state = room.blitzState;
   clearBlitzTimers(room);
   room.clearCountdownTimer();
+  state.startsAt = null;
   room.status = "FINISHED";
 
   for (const entry of Object.values(state.players)) {
@@ -390,6 +421,7 @@ function endBlitzRound(room, { reason = "all_finished", now = Date.now } = {}) {
 
   // Ensure every Blitz participant has a sessionScores entry (even if they disconnected/left)
   for (const entry of Object.values(state.players)) {
+    if (room.isSpectatingHost && room.isSpectatingHost(entry.playerId)) continue;
     if (!(entry.playerId in room.sessionScores)) {
       room.sessionScores[entry.playerId] = 0;
     }
@@ -397,6 +429,14 @@ function endBlitzRound(room, { reason = "all_finished", now = Date.now } = {}) {
 
   const standings = buildBlitzStandings(room);
   const sessionScores = room.getSessionScoresSnapshot();
+  const eventLeaderboard =
+    typeof room.recordEventRoundResults === "function"
+      ? room.recordEventRoundResults({
+          standings,
+          winnerPlayerId,
+          isTie: false,
+        })
+      : [];
 
   return {
     roomId: room.roomId,
@@ -410,6 +450,7 @@ function endBlitzRound(room, { reason = "all_finished", now = Date.now } = {}) {
     podium: standings.slice(0, 3),
     standings,
     sessionScores,
+    eventLeaderboard,
     matchesPlayed: room.matchesPlayed,
   };
 }
@@ -606,6 +647,45 @@ function markBlitzPlayerStalled(room, playerId, { now = Date.now } = {}) {
   return { updated: true, progress, gameOverPayload };
 }
 
+/**
+ * Removes a kicked player from an active/countdown Blitz round and checks whether
+ * the round should conclude (0 remaining participants or all remaining connected racers finished).
+ */
+function removeBlitzPlayer(room, playerId, { now = Date.now } = {}) {
+  if (!room || !room.blitzState) {
+    return { removed: false, gameOverPayload: null };
+  }
+  if (room.status !== "ACTIVE" && room.status !== "COUNTDOWN") {
+    return { removed: false, gameOverPayload: null };
+  }
+
+  const state = room.blitzState;
+  clearPlayerStallTimer(room, playerId);
+  const entry = state.players[playerId];
+  if (!entry) {
+    return { removed: false, gameOverPayload: null };
+  }
+
+  if (entry.finished && state.finishedCount > 0) {
+    state.finishedCount -= 1;
+  }
+  delete state.players[playerId];
+  state.playerOrder = state.playerOrder.filter((id) => id !== playerId);
+
+  let gameOverPayload = null;
+  if (Object.keys(state.players).length === 0) {
+    gameOverPayload = endBlitzRound(room, {
+      reason: "all_finished",
+      now,
+      allowCountdown: true,
+    });
+  } else if (room.status === "ACTIVE" && areAllConnectedPlayersFinished(room)) {
+    gameOverPayload = endBlitzRound(room, { reason: "all_finished", now });
+  }
+
+  return { removed: true, gameOverPayload };
+}
+
 module.exports = {
   DEFAULT_PUZZLE_COUNT,
   ALLOWED_PUZZLE_COUNTS,
@@ -628,4 +708,5 @@ module.exports = {
   submitBlitzSolution,
   markBlitzPlayerDisconnected,
   markBlitzPlayerStalled,
+  removeBlitzPlayer,
 };

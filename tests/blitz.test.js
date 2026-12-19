@@ -956,9 +956,14 @@ describe("Blitz per-player 60s stall cutoff (<= 8 players only)", () => {
       assert.equal(room.status, "FINISHED");
       assert.equal(room.blitzState.stallTimers.size, 0);
 
-      // Start rematch immediately -> wait 50ms (past when round-1 timers would have fired, before round-2's 80ms)
-      await p1.send("blitz:rematch", {});
-      const rematchRes = await p2.send("blitz:rematch", {});
+      // Start next round immediately via host (3 active players -> host controls next round; non-host rematch rejected)
+      const nonHostRematch = await p2.send("blitz:rematch", {});
+      assert.equal(nonHostRematch.ok, false);
+      assert.equal(
+        nonHostRematch.error,
+        "Host controls starting the next round.",
+      );
+      const rematchRes = await p1.send("blitz:rematch", {});
       assert.equal(rematchRes.ok, true);
       assert.equal(rematchRes.started, true);
       assert.equal(room.status, "ACTIVE");

@@ -346,15 +346,7 @@ describe("Private group rooms (2+ players), observers, and mode threshold rules"
       assert.equal(p3State.ready, false);
       assert.equal(p5State.role, "observer");
 
-      // Start Blitz once all 3 connected active players are ready
-      const notReadyBlitz = await p1.send("startGame", { roomId });
-      assert.equal(notReadyBlitz.ok, false);
-      assert.match(notReadyBlitz.error, /ready/i);
-
-      await p1.send("playerReady", { ready: true });
-      await p2.send("playerReady", { ready: true });
-      await obs1.send("playerReady", { ready: true });
-
+      // With 3+ active players (> 2), host can start Blitz immediately without requiring ready-up
       const startedBlitz = await p1.send("startGame", { roomId });
       assert.equal(startedBlitz.ok, true);
       assert.equal(startedBlitz.room.status, "ACTIVE");

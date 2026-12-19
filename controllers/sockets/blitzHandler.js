@@ -13,21 +13,18 @@ const {
   submitBlitzSolution,
   markBlitzPlayerDisconnected,
   markBlitzPlayerStalled,
+  removeBlitzPlayer,
 } = require("../../services/blitzEngine");
+const {
+  resolveRoom,
+  resolveCountdownMs,
+  emitMatchStartStates,
+  prepareMatchStart,
+  handleModeRematch,
+} = require("./socketUtils");
+const { clearTimeTrialTimers } = require("../../services/timeTrialEngine");
 
 const DEFAULT_COUNTDOWN_MS = 0;
-
-/**
- * Resolves a room from either an explicit roomId payload or the socket's active mapping.
- */
-function resolveRoom(activeRooms, socketToRoom, socket, rawRoomId) {
-  const normalized =
-    typeof rawRoomId === "string" && rawRoomId.trim()
-      ? rawRoomId.trim().toUpperCase()
-      : socketToRoom.get(socket.id);
-  if (!normalized) return null;
-  return activeRooms.get(normalized) || null;
-}
 
 /**
  * Broadcasts `blitz:gameOver` and `roomUpdated` when a Blitz round concludes.
@@ -203,18 +200,22 @@ function startBlitzMatch({
     return { ok: false, error: "Room is not configured for Blitz mode" };
   }
 
+  const minPlayers = room.getMinPlayersToStart();
   if (
-    room.activePlayers.length < 2 ||
-    room.connectedActivePlayers.length < 2
+    room.activePlayers.length < minPlayers ||
+    room.connectedActivePlayers.length < minPlayers
   ) {
     return {
       ok: false,
-      error: "Blitz mode requires at least 2 connected players",
+      error: room.hostSpectates
+        ? "At least 1 connected player is required to start"
+        : "Blitz mode requires at least 2 connected players",
     };
   }
 
   room.clearCountdownTimer();
   clearBlitzTimers(room);
+  clearTimeTrialTimers(room);
 
   const initResult = initBlitzMatch(room, {
     puzzleCount,
@@ -243,21 +244,13 @@ function startBlitzMatch({
     });
   }
 
-  // Send each participant their starting puzzle & live player progress list
-  for (const player of room.activePlayers) {
-    if (!player.socketId || !player.connected) continue;
-    const playerState = getPlayerBlitzState(room, player.playerId);
-    io.to(player.socketId).emit("blitz:matchStarted", playerState);
-  }
-
-  // Send connected observers read-only spectator progress state
-  for (const player of Object.values(room.players)) {
-    if (player.role !== "observer" || !player.socketId || !player.connected) {
-      continue;
-    }
-    const observerState = getPlayerBlitzState(room, player.playerId);
-    io.to(player.socketId).emit("blitz:state", observerState);
-  }
+  emitMatchStartStates({
+    io,
+    room,
+    startEvent: "blitz:matchStarted",
+    stateEvent: "blitz:state",
+    getState: getPlayerBlitzState,
+  });
 
   if (room.status === "ACTIVE") {
     scheduleFailsafeTimer({
@@ -349,6 +342,44 @@ function handleBlitzPlayerDisconnect({ io, room, playerId, now = undefined }) {
 }
 
 /**
+ * Handles a player being kicked by the host during an active/countdown Blitz round:
+ * removes them from active participants and finalizes the round if all remaining
+ * racers have finished or 0 active participants remain.
+ */
+function handleBlitzPlayerKick({ io, room, playerId, now = undefined }) {
+  if (!room || room.mode !== "blitz" || !room.blitzState) return null;
+
+  const runtimeNow = now || room.blitzState._runtimeConfig?.now || Date.now;
+  const { gameOverPayload } = removeBlitzPlayer(room, playerId, {
+    now: runtimeNow,
+  });
+
+  if (gameOverPayload) {
+    emitBlitzGameOver({ io, room, gameOverPayload });
+  }
+
+  return gameOverPayload;
+}
+
+/**
+ * Ends an active or countdown Blitz round early at the host's request, marking
+ * unfinished players DNF and broadcasting `blitz:gameOver` (`reason: "host_ended"`).
+ */
+function endBlitzRoundEarly({ io, room, now = undefined }) {
+  if (!room || room.mode !== "blitz" || !room.blitzState) return null;
+  const runtimeNow = now || room.blitzState._runtimeConfig?.now || Date.now;
+  const gameOverPayload = endBlitzRound(room, {
+    reason: "host_ended",
+    now: runtimeNow,
+    allowCountdown: true,
+  });
+  if (gameOverPayload) {
+    emitBlitzGameOver({ io, room, gameOverPayload });
+  }
+  return gameOverPayload;
+}
+
+/**
  * Play Again handler for FINISHED Blitz rooms: starts a fresh Blitz race once all
  * connected active players (2+) have opted in, preserving persistent session wins.
  */
@@ -366,75 +397,37 @@ function handleBlitzRematch({
   puzzleGenerator = undefined,
   now = Date.now,
 }) {
-  const fail = (error) => {
-    if (typeof ack === "function") ack({ ok: false, error });
-  };
-
-  const room = resolveRoom(activeRooms, socketToRoom, socket, payload?.roomId);
-  if (!room) return fail("Room not found");
-  if (room.mode !== "blitz") {
-    return fail("Room is not in Blitz mode");
-  }
-
-  const player = room.getPlayer(socket.data.playerId);
-  if (!player) return fail("Player is not in this room");
-  if (player.role === "observer") {
-    return fail("Observers cannot trigger a rematch");
-  }
-
-  if (room.status !== "FINISHED") {
-    return fail("Match is not finished");
-  }
-
-  player.ready = true;
-  room.touchActivity();
-
-  const connectedPlayers = room.connectedActivePlayers;
-  const allReady =
-    connectedPlayers.length >= 2 && connectedPlayers.every((p) => p.ready);
-
-  if (allReady) {
-    const effectiveCountdownMs =
-      typeof payload?.countdownMs === "number" && payload.countdownMs >= 0
-        ? payload.countdownMs
-        : defaultCountdownMs;
-
-    const runtimeConfig = room.blitzState?._runtimeConfig || {};
-    const started = startBlitzMatch({
-      io,
-      room,
-      activeRooms,
-      countdownMs: effectiveCountdownMs,
-      silentCutoffMs:
-        runtimeConfig.silentCutoffMs !== undefined
-          ? runtimeConfig.silentCutoffMs
-          : silentCutoffMs,
-      stallCutoffMs:
-        runtimeConfig.stallCutoffMs !== undefined
-          ? runtimeConfig.stallCutoffMs
-          : stallCutoffMs,
-      failsafeTimeoutMs:
-        runtimeConfig.failsafeTimeoutMs !== undefined
-          ? runtimeConfig.failsafeTimeoutMs
-          : failsafeTimeoutMs,
-      puzzleGenerator,
-      now: runtimeConfig.now || now,
-      emitRoomUpdated: true,
-    });
-    if (!started.ok) {
-      return fail(started.error);
-    }
-
-    if (typeof ack === "function") {
-      ack({ ok: true, started: true, room: started.room });
-    }
-    return;
-  }
-
-  io.to(room.roomId).emit("roomUpdated", room.toPublicState());
-  if (typeof ack === "function") {
-    ack({ ok: true, started: false });
-  }
+  return handleModeRematch({
+    io,
+    socket,
+    activeRooms,
+    socketToRoom,
+    payload,
+    ack,
+    expectedMode: "blitz",
+    modeMismatchError: "Room is not in Blitz mode",
+    defaultCountdownMs,
+    startRound: (room, countdownMs) => {
+      const cfg = room.blitzState?._runtimeConfig || {};
+      return startBlitzMatch({
+        io,
+        room,
+        activeRooms,
+        countdownMs,
+        silentCutoffMs:
+          cfg.silentCutoffMs !== undefined ? cfg.silentCutoffMs : silentCutoffMs,
+        stallCutoffMs:
+          cfg.stallCutoffMs !== undefined ? cfg.stallCutoffMs : stallCutoffMs,
+        failsafeTimeoutMs:
+          cfg.failsafeTimeoutMs !== undefined
+            ? cfg.failsafeTimeoutMs
+            : failsafeTimeoutMs,
+        puzzleGenerator,
+        now: cfg.now || now,
+        emitRoomUpdated: true,
+      });
+    },
+  });
 }
 
 /**
@@ -460,41 +453,23 @@ function registerBlitzHandlers({
       if (typeof ack === "function") ack({ ok: false, error });
     };
 
-    const room = resolveRoom(activeRooms, socketToRoom, socket, payload?.roomId);
-    if (!room) return fail("Room not found");
-    if (room.mode !== "blitz") {
-      return fail("Room is not configured for Blitz mode");
-    }
-
-    const player = room.getPlayer(socket.data.playerId);
-    if (!player) return fail("Player is not in this room");
-    if (room.hostPlayerId !== player.playerId) {
-      return fail("Only the room host can start the game");
-    }
-    if (room.status !== "WAITING") {
-      return fail("Game has already started");
-    }
-
-    const connectedPlayers = room.connectedActivePlayers;
-    if (connectedPlayers.length < 2) {
-      return fail("At least 2 connected players are required to start");
-    }
-    if (!connectedPlayers.every((p) => p.ready)) {
-      return fail("All connected players must be ready to start.");
-    }
-
-    const effectiveCountdownMs =
-      typeof payload?.countdownMs === "number" && payload.countdownMs >= 0
-        ? payload.countdownMs
-        : defaultCountdownMs;
+    const prep = prepareMatchStart({
+      activeRooms,
+      socketToRoom,
+      socket,
+      payload,
+      expectedMode: "blitz",
+      modeMismatchError: "Room is not configured for Blitz mode",
+    });
+    if (!prep.ok) return fail(prep.error);
 
     const result = startBlitzMatch({
       io,
-      room,
+      room: prep.room,
       activeRooms,
       puzzleCount: payload?.puzzleCount,
       difficulty: payload?.difficulty,
-      countdownMs: effectiveCountdownMs,
+      countdownMs: resolveCountdownMs(payload, defaultCountdownMs),
       silentCutoffMs,
       stallCutoffMs,
       failsafeTimeoutMs,
@@ -502,13 +477,8 @@ function registerBlitzHandlers({
       now,
       emitRoomUpdated: true,
     });
-    if (!result.ok) {
-      return fail(result.error);
-    }
-
-    if (typeof ack === "function") {
-      ack({ ok: true, room: result.room });
-    }
+    if (!result.ok) return fail(result.error);
+    if (typeof ack === "function") ack({ ok: true, room: result.room });
   });
 
   // Authoritatively validates a Blitz puzzle submission for the submitting player only
@@ -657,5 +627,8 @@ function registerBlitzHandlers({
 registerBlitzHandlers.startBlitzMatch = startBlitzMatch;
 registerBlitzHandlers.handleBlitzRematch = handleBlitzRematch;
 registerBlitzHandlers.handleBlitzPlayerDisconnect = handleBlitzPlayerDisconnect;
+registerBlitzHandlers.handleBlitzPlayerKick = handleBlitzPlayerKick;
+registerBlitzHandlers.endBlitzRoundEarly = endBlitzRoundEarly;
+registerBlitzHandlers.emitBlitzGameOver = emitBlitzGameOver;
 
 module.exports = registerBlitzHandlers;

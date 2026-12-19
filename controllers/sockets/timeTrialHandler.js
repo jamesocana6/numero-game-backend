@@ -1,4 +1,12 @@
 const {
+  resolveRoom,
+  resolveCountdownMs,
+  emitMatchStartStates,
+  prepareMatchStart,
+  handleModeRematch,
+} = require("./socketUtils");
+const { clearBlitzTimers } = require("../../services/blitzEngine");
+const {
   ROUND_DURATION_MS,
   clearTimeTrialTimers,
   initTimeTrialMatch,
@@ -6,21 +14,10 @@ const {
   getPlayerTimeTrialState,
   endTimeTrialRound,
   submitTimeTrialSolution,
+  removeTimeTrialPlayer,
 } = require("../../services/timeTrialEngine");
 
 const DEFAULT_COUNTDOWN_MS = 0;
-
-/**
- * Resolves a room from either an explicit roomId payload or the socket's active mapping.
- */
-function resolveRoom(activeRooms, socketToRoom, socket, rawRoomId) {
-  const normalized =
-    typeof rawRoomId === "string" && rawRoomId.trim()
-      ? rawRoomId.trim().toUpperCase()
-      : socketToRoom.get(socket.id);
-  if (!normalized) return null;
-  return activeRooms.get(normalized) || null;
-}
 
 /**
  * Broadcasts `timeTrial:gameOver` and `roomUpdated` when a Time Trial round ends.
@@ -71,7 +68,7 @@ function startTimeTrialMatch({
   room,
   activeRooms = null,
   difficulty = undefined,
-  durationMs = ROUND_DURATION_MS,
+  durationMs = undefined,
   countdownMs = DEFAULT_COUNTDOWN_MS,
   puzzleGenerator = undefined,
   puzzleBatchFetcher = undefined,
@@ -83,22 +80,31 @@ function startTimeTrialMatch({
     return { ok: false, error: "Room is not configured for Time Trial mode" };
   }
 
+  const minPlayers = room.getMinPlayersToStart();
   if (
-    room.activePlayers.length < 2 ||
-    room.connectedActivePlayers.length < 2
+    room.activePlayers.length < minPlayers ||
+    room.connectedActivePlayers.length < minPlayers
   ) {
     return {
       ok: false,
-      error: "Time Trial mode requires at least 2 connected players",
+      error: room.hostSpectates
+        ? "At least 1 connected player is required to start"
+        : "Time Trial mode requires at least 2 connected players",
     };
   }
 
+  const effectiveDurationMs =
+    typeof durationMs === "number" && durationMs > 0
+      ? durationMs
+      : (room.durationSeconds || 60) * 1000;
+
   room.clearCountdownTimer();
+  clearBlitzTimers(room);
   clearTimeTrialTimers(room);
 
   const initResult = initTimeTrialMatch(room, {
     difficulty,
-    durationMs,
+    durationMs: effectiveDurationMs,
     countdownMs,
     puzzleGenerator,
     now,
@@ -109,7 +115,7 @@ function startTimeTrialMatch({
 
   // Internal runtime configuration (never serialized to clients)
   room.timeTrialState._runtimeConfig = {
-    durationMs,
+    durationMs: effectiveDurationMs,
     puzzleGenerator,
     puzzleBatchFetcher,
     now,
@@ -123,21 +129,13 @@ function startTimeTrialMatch({
     });
   }
 
-  // Deal starting puzzle & synced clock (`roundStartedAt` / `endsAt`) to each active participant
-  for (const player of room.activePlayers) {
-    if (!player.socketId || !player.connected) continue;
-    const playerState = getPlayerTimeTrialState(room, player.playerId);
-    io.to(player.socketId).emit("timeTrial:matchStarted", playerState);
-  }
-
-  // Send read-only spectator state to any connected observers
-  for (const player of Object.values(room.players)) {
-    if (player.role !== "observer" || !player.socketId || !player.connected) {
-      continue;
-    }
-    const observerState = getPlayerTimeTrialState(room, player.playerId);
-    io.to(player.socketId).emit("timeTrial:state", observerState);
-  }
+  emitMatchStartStates({
+    io,
+    room,
+    startEvent: "timeTrial:matchStarted",
+    stateEvent: "timeTrial:state",
+    getState: getPlayerTimeTrialState,
+  });
 
   if (room.status === "ACTIVE") {
     scheduleRoundEndTimer({ io, room, activeRooms, now });
@@ -167,6 +165,43 @@ function startTimeTrialMatch({
 }
 
 /**
+ * Handles a player being kicked by the host during an active/countdown Time Trial round:
+ * removes them from active participants and ends the round cleanly if 0 participants remain.
+ */
+function handleTimeTrialPlayerKick({ io, room, playerId, now = undefined }) {
+  if (!room || room.mode !== "time-trial" || !room.timeTrialState) return null;
+
+  const runtimeNow = now || room.timeTrialState._runtimeConfig?.now || Date.now;
+  const { gameOverPayload } = removeTimeTrialPlayer(room, playerId, {
+    now: runtimeNow,
+  });
+
+  if (gameOverPayload) {
+    emitTimeTrialGameOver({ io, room, gameOverPayload });
+  }
+
+  return gameOverPayload;
+}
+
+/**
+ * Ends an active or countdown Time Trial round early at the host's request,
+ * locking current scores and emitting `timeTrial:gameOver` (`reason: "host_ended"`).
+ */
+function endTimeTrialRoundEarly({ io, room, now = undefined }) {
+  if (!room || room.mode !== "time-trial" || !room.timeTrialState) return null;
+  const runtimeNow = now || room.timeTrialState._runtimeConfig?.now || Date.now;
+  const gameOverPayload = endTimeTrialRound(room, {
+    reason: "host_ended",
+    now: runtimeNow,
+    allowCountdown: true,
+  });
+  if (gameOverPayload) {
+    emitTimeTrialGameOver({ io, room, gameOverPayload });
+  }
+  return gameOverPayload;
+}
+
+/**
  * Play Again CTA for FINISHED Time Trial rooms: resets scores, generates a fresh
  * 5-puzzle shared batch, and restarts the 60s clock once all connected players opt in,
  * preserving persistent session head-to-head / win scores.
@@ -184,69 +219,31 @@ function handleTimeTrialRematch({
   puzzleBatchFetcher = undefined,
   now = Date.now,
 }) {
-  const fail = (error) => {
-    if (typeof ack === "function") ack({ ok: false, error });
-  };
-
-  const room = resolveRoom(activeRooms, socketToRoom, socket, payload?.roomId);
-  if (!room) return fail("Room not found");
-  if (room.mode !== "time-trial") {
-    return fail("Room is not in Time Trial mode");
-  }
-
-  const player = room.getPlayer(socket.data.playerId);
-  if (!player) return fail("Player is not in this room");
-  if (player.role === "observer") {
-    return fail("Observers cannot trigger a rematch");
-  }
-
-  if (room.status !== "FINISHED") {
-    return fail("Match is not finished");
-  }
-
-  player.ready = true;
-  room.touchActivity();
-
-  const connectedPlayers = room.connectedActivePlayers;
-  const allReady =
-    connectedPlayers.length >= 2 && connectedPlayers.every((p) => p.ready);
-
-  if (allReady) {
-    const effectiveCountdownMs =
-      typeof payload?.countdownMs === "number" && payload.countdownMs >= 0
-        ? payload.countdownMs
-        : defaultCountdownMs;
-
-    const runtimeConfig = room.timeTrialState?._runtimeConfig || {};
-    const started = startTimeTrialMatch({
-      io,
-      room,
-      activeRooms,
-      durationMs:
-        runtimeConfig.durationMs !== undefined
-          ? runtimeConfig.durationMs
-          : durationMs,
-      countdownMs: effectiveCountdownMs,
-      puzzleGenerator: runtimeConfig.puzzleGenerator || puzzleGenerator,
-      puzzleBatchFetcher:
-        runtimeConfig.puzzleBatchFetcher || puzzleBatchFetcher,
-      now: runtimeConfig.now || now,
-      emitRoomUpdated: true,
-    });
-    if (!started.ok) {
-      return fail(started.error);
-    }
-
-    if (typeof ack === "function") {
-      ack({ ok: true, started: true, room: started.room });
-    }
-    return;
-  }
-
-  io.to(room.roomId).emit("roomUpdated", room.toPublicState());
-  if (typeof ack === "function") {
-    ack({ ok: true, started: false });
-  }
+  return handleModeRematch({
+    io,
+    socket,
+    activeRooms,
+    socketToRoom,
+    payload,
+    ack,
+    expectedMode: "time-trial",
+    modeMismatchError: "Room is not in Time Trial mode",
+    defaultCountdownMs,
+    startRound: (room, countdownMs) => {
+      const cfg = room.timeTrialState?._runtimeConfig || {};
+      return startTimeTrialMatch({
+        io,
+        room,
+        activeRooms,
+        durationMs: cfg.durationMs !== undefined ? cfg.durationMs : durationMs,
+        countdownMs,
+        puzzleGenerator: cfg.puzzleGenerator || puzzleGenerator,
+        puzzleBatchFetcher: cfg.puzzleBatchFetcher || puzzleBatchFetcher,
+        now: cfg.now || now,
+        emitRoomUpdated: true,
+      });
+    },
+  });
 }
 
 /**
@@ -261,7 +258,7 @@ function registerTimeTrialHandlers({
   activeRooms,
   socketToRoom,
   defaultCountdownMs = DEFAULT_COUNTDOWN_MS,
-  durationMs = ROUND_DURATION_MS,
+  durationMs = undefined,
   puzzleGenerator = undefined,
   puzzleBatchFetcher = undefined,
   now = Date.now,
@@ -271,53 +268,33 @@ function registerTimeTrialHandlers({
       if (typeof ack === "function") ack({ ok: false, error });
     };
 
-    const room = resolveRoom(activeRooms, socketToRoom, socket, payload?.roomId);
-    if (!room) return fail("Room not found");
-    if (room.mode !== "time-trial") {
-      return fail("Room is not configured for Time Trial mode");
-    }
-
-    const player = room.getPlayer(socket.data.playerId);
-    if (!player) return fail("Player is not in this room");
-    if (room.hostPlayerId !== player.playerId) {
-      return fail("Only the room host can start the game");
-    }
-    if (room.status !== "WAITING") {
-      return fail("Game has already started");
-    }
-
-    const connectedPlayers = room.connectedActivePlayers;
-    if (connectedPlayers.length < 2) {
-      return fail("At least 2 connected players are required to start");
-    }
-    if (!connectedPlayers.every((p) => p.ready)) {
-      return fail("All connected players must be ready to start.");
-    }
-
-    const effectiveCountdownMs =
-      typeof payload?.countdownMs === "number" && payload.countdownMs >= 0
-        ? payload.countdownMs
-        : defaultCountdownMs;
+    const prep = prepareMatchStart({
+      activeRooms,
+      socketToRoom,
+      socket,
+      payload,
+      expectedMode: "time-trial",
+      modeMismatchError: "Room is not configured for Time Trial mode",
+    });
+    if (!prep.ok) return fail(prep.error);
 
     const result = startTimeTrialMatch({
       io,
-      room,
+      room: prep.room,
       activeRooms,
       difficulty: payload?.difficulty,
-      durationMs,
-      countdownMs: effectiveCountdownMs,
+      durationMs:
+        typeof durationMs === "number"
+          ? durationMs
+          : prep.room.durationSeconds * 1000,
+      countdownMs: resolveCountdownMs(payload, defaultCountdownMs),
       puzzleGenerator,
       puzzleBatchFetcher,
       now,
       emitRoomUpdated: true,
     });
-    if (!result.ok) {
-      return fail(result.error);
-    }
-
-    if (typeof ack === "function") {
-      ack({ ok: true, room: result.room });
-    }
+    if (!result.ok) return fail(result.error);
+    if (typeof ack === "function") ack({ ok: true, room: result.room });
   });
 
   // Authoritatively validates a Time Trial solution for the submitting player only
@@ -406,5 +383,8 @@ function registerTimeTrialHandlers({
 
 registerTimeTrialHandlers.startTimeTrialMatch = startTimeTrialMatch;
 registerTimeTrialHandlers.handleTimeTrialRematch = handleTimeTrialRematch;
+registerTimeTrialHandlers.handleTimeTrialPlayerKick = handleTimeTrialPlayerKick;
+registerTimeTrialHandlers.endTimeTrialRoundEarly = endTimeTrialRoundEarly;
+registerTimeTrialHandlers.emitTimeTrialGameOver = emitTimeTrialGameOver;
 
 module.exports = registerTimeTrialHandlers;

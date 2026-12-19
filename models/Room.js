@@ -12,6 +12,7 @@ const {
 const { clearTimeTrialTimers } = require("../services/timeTrialEngine");
 
 const DEFAULT_MAX_PLAYERS = 16;
+const CLASSROOM_MAX_PLAYERS = 120;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const DEFAULT_MODE = "pressure";
 const ALLOWED_MODES = new Set(["blitz", "time-trial", "pressure"]);
@@ -20,11 +21,12 @@ const ALLOWED_DURATION_SECONDS = new Set([60, 90, 120]);
 
 /**
  * Returns the allowed game modes for a given active player count in private rooms:
+ * - hostSpectates === true: blitz or time-trial only
  * - 1-2 players: pressure, blitz, or time-trial
  * - 3+ players: blitz or time-trial
  */
-function getAllowedModesForPlayerCount(playerCount) {
-  return playerCount >= 3
+function getAllowedModesForPlayerCount(playerCount, hostSpectates = false) {
+  return hostSpectates || playerCount >= 3
     ? ["blitz", "time-trial"]
     : ["pressure", "blitz", "time-trial"];
 }
@@ -32,15 +34,15 @@ function getAllowedModesForPlayerCount(playerCount) {
 /**
  * Returns the default game mode for a given active player count in private rooms.
  */
-function getDefaultModeForPlayerCount(playerCount) {
-  return playerCount >= 3 ? "blitz" : "pressure";
+function getDefaultModeForPlayerCount(playerCount, hostSpectates = false) {
+  return hostSpectates || playerCount >= 3 ? "blitz" : "pressure";
 }
 
 /**
- * Checks whether `mode` is allowed for the given active player count.
+ * Checks whether `mode` is allowed for the given active player count and spectate setting.
  */
-function isModeAllowedForPlayerCount(mode, playerCount) {
-  return getAllowedModesForPlayerCount(playerCount).includes(mode);
+function isModeAllowedForPlayerCount(mode, playerCount, hostSpectates = false) {
+  return getAllowedModesForPlayerCount(playerCount, hostSpectates).includes(mode);
 }
 
 /**
@@ -86,22 +88,41 @@ class Room {
       pointsToWin = DEFAULT_POINTS_TO_WIN,
       puzzleCount = DEFAULT_PUZZLE_COUNT,
       durationSeconds = DEFAULT_DURATION_SECONDS,
-      maxPlayers = DEFAULT_MAX_PLAYERS,
+      maxPlayers = undefined,
+      hostSpectates = false,
     } = {},
   ) {
     this.roomId = roomId;
     this.type = type; // '1v1' | 'private'
-    this.mode = normalizeMode(mode); // 'pressure' | 'blitz' | 'time-trial'
+    this.hostSpectates = Boolean(hostSpectates);
+    const normalizedMode = normalizeMode(mode); // 'pressure' | 'blitz' | 'time-trial'
+    this.mode =
+      this.hostSpectates && normalizedMode === "pressure"
+        ? "blitz"
+        : normalizedMode;
     this.difficulty = normalizeDifficulty(difficulty); // 'e' | 'm' | 'h'
     this.pointsToWin = sanitizePointsToWin(pointsToWin); // 3 | 5 | 7 (default 5)
     this.scoreToWin = this.pointsToWin; // Synced alias for Pressure clients
     this.puzzleCount = sanitizePuzzleCount(puzzleCount); // 5 | 10 | 15 (default 10)
     this.durationSeconds = sanitizeDurationSeconds(durationSeconds); // 60 | 90 | 120 (default 60)
-    const parsedMaxPlayers = Number(maxPlayers);
-    this.maxPlayers =
-      Number.isInteger(parsedMaxPlayers) && parsedMaxPlayers >= 2
-        ? Math.min(parsedMaxPlayers, DEFAULT_MAX_PLAYERS)
+
+    const defaultCap =
+      this.hostSpectates ||
+      this.mode === "blitz" ||
+      this.mode === "time-trial"
+        ? CLASSROOM_MAX_PLAYERS
         : DEFAULT_MAX_PLAYERS;
+    const hasExplicitMaxPlayers =
+      maxPlayers !== undefined && maxPlayers !== null;
+    const parsedMaxPlayers = Number(maxPlayers);
+    this._customMaxPlayers =
+      hasExplicitMaxPlayers &&
+      Number.isInteger(parsedMaxPlayers) &&
+      parsedMaxPlayers >= 2;
+    this.maxPlayers = this._customMaxPlayers
+      ? Math.min(parsedMaxPlayers, CLASSROOM_MAX_PLAYERS)
+      : defaultCap;
+
     this.hostPlayerId = null; // Persistent playerId of the room host
     this.status = "WAITING"; // 'WAITING' | 'COUNTDOWN' | 'ACTIVE' | 'FINISHED'
     this.players = {}; // Map of playerId -> Player
@@ -112,15 +133,88 @@ class Room {
     this.blitzState = null;
     this.timeTrialState = null;
 
-    // Per-room session score tracking (persists across rematches within this room)
+    // Per-room session score & cumulative event leaderboard tracking (persists across rounds)
     this.matchesPlayed = 0;
     this.sessionScores = {}; // Map of playerId -> cumulative match wins in this room
+    this.eventLeaderboardMap = new Map(); // Map of playerId -> cumulative event entry
 
     // Lifecycle & cleanup timers
     this.lastActivityAt = Date.now();
     this.countdownTimerId = null;
     this.inactivityTimerId = null;
     this._inactivityConfig = null;
+  }
+
+  /**
+   * Returns true if `playerId` is the room host AND the room has `hostSpectates: true`.
+   */
+  isSpectatingHost(playerId) {
+    return Boolean(
+      this.hostSpectates && playerId && this.hostPlayerId === playerId,
+    );
+  }
+
+  /**
+   * Minimum connected active solvers required to start a match in this room.
+   */
+  getMinPlayersToStart() {
+    return this.hostSpectates ? 1 : 2;
+  }
+
+  /**
+   * Whether this room skips per-player ready-up checks (Classroom / Event / 3+ players).
+   */
+  skipsReadyCheck() {
+    return this.hostSpectates || this.activePlayers.length > 2;
+  }
+
+  /**
+   * Previews the active solver list for a candidate `hostSpectates` setting,
+   * optionally including connected observers that would be promoted.
+   */
+  previewActivePlayers({
+    hostSpectates = this.hostSpectates,
+    includeConnectedObservers = false,
+  } = {}) {
+    return Object.values(this.players).filter(
+      (p) =>
+        (p.role !== "observer" || (includeConnectedObservers && p.connected)) &&
+        !(hostSpectates && p.playerId === this.hostPlayerId),
+    );
+  }
+
+  /**
+   * Updates `hostSpectates`, keeping host readiness, pre-match `sessionScores`,
+   * and classroom capacity consistent.
+   */
+  setHostSpectates(enabled) {
+    this.hostSpectates = Boolean(enabled);
+    const host = this.hostPlayerId ? this.getPlayer(this.hostPlayerId) : null;
+    if (this.hostSpectates) {
+      if (this.matchesPlayed === 0) {
+        delete this.sessionScores[this.hostPlayerId];
+      }
+      if (host) host.ready = false;
+    } else if (host && !(this.hostPlayerId in this.sessionScores)) {
+      this.sessionScores[this.hostPlayerId] = host.sessionWins || 0;
+    }
+    this.ensureClassroomCapacity();
+  }
+
+  /**
+   * Expands room capacity to classroom size when switching to event/group modes
+   * (unless an explicit custom cap was provided on creation).
+   */
+  ensureClassroomCapacity() {
+    if (
+      !this._customMaxPlayers &&
+      (this.hostSpectates ||
+        this.mode === "blitz" ||
+        this.mode === "time-trial") &&
+      this.maxPlayers < CLASSROOM_MAX_PLAYERS
+    ) {
+      this.maxPlayers = CLASSROOM_MAX_PLAYERS;
+    }
   }
 
   /**
@@ -140,7 +234,10 @@ class Room {
       assignedRole = "host";
     }
     const player = new Player(socketId, username, userId, playerId, assignedRole);
-    if (assignedRole !== "observer") {
+    if (
+      assignedRole !== "observer" &&
+      !this.isSpectatingHost(player.playerId)
+    ) {
       const existingWins = this.sessionScores[player.playerId] || 0;
       player.sessionWins = existingWins;
       this.sessionScores[player.playerId] = existingWins;
@@ -182,10 +279,18 @@ class Room {
 
     if (this.hostPlayerId === removed.playerId) {
       const nextHost =
-        this.connectedActivePlayers[0] || this.activePlayers[0] || null;
+        this.connectedActivePlayers[0] ||
+        this.activePlayers[0] ||
+        Object.values(this.players).find((p) => p.connected) ||
+        Object.values(this.players)[0] ||
+        null;
       this.hostPlayerId = nextHost ? nextHost.playerId : null;
       if (nextHost) {
         nextHost.role = "host";
+      }
+      // Permanent host departure transfers ownership to an active participant
+      if (this.hostSpectates) {
+        this.hostSpectates = false;
       }
     }
     return removed;
@@ -207,7 +312,11 @@ class Room {
   }
 
   get activePlayers() {
-    return Object.values(this.players).filter((p) => p.role !== "observer");
+    return Object.values(this.players).filter(
+      (p) =>
+        p.role !== "observer" &&
+        !(this.hostSpectates && p.playerId === this.hostPlayerId),
+    );
   }
 
   get connectedActivePlayers() {
@@ -221,12 +330,16 @@ class Room {
 
   /**
    * Promotes any connected `observer` participants to `role: "player"` (`ready: false`)
-   * when returning a room to WAITING so they participate in the next match.
+   * when returning a room to WAITING or starting a new round (excluding a spectating host).
    */
   promoteConnectedObservers() {
     const promoted = [];
     for (const player of Object.values(this.players)) {
-      if (player.role === "observer" && player.connected) {
+      if (
+        player.role === "observer" &&
+        player.connected &&
+        !this.isSpectatingHost(player.playerId)
+      ) {
         player.role = "player";
         player.ready = false;
         const existingWins = this.sessionScores[player.playerId] || 0;
@@ -239,16 +352,16 @@ class Room {
   }
 
   /**
-   * Auto-switches room mode across the 2 <-> 3+ active player threshold if the
-   * current mode is no longer allowed, keeping `time-trial` unchanged.
-   * Returns true if `this.mode` changed.
+   * Auto-switches room mode across the 2 <-> 3+ active player threshold or when
+   * `hostSpectates` is enabled if the current mode is no longer allowed,
+   * keeping `time-trial` unchanged. Returns true if `this.mode` changed.
    */
   reconcileModeForPlayerCount() {
     const count = this.activePlayers.length;
-    if (isModeAllowedForPlayerCount(this.mode, count)) {
+    if (isModeAllowedForPlayerCount(this.mode, count, this.hostSpectates)) {
       return false;
     }
-    this.mode = getDefaultModeForPlayerCount(count);
+    this.mode = getDefaultModeForPlayerCount(count, this.hostSpectates);
     return true;
   }
 
@@ -285,11 +398,126 @@ class Room {
       snapshot[player.playerId] = player.sessionWins;
     }
     for (const [playerId, wins] of Object.entries(this.sessionScores)) {
+      if (this.isSpectatingHost(playerId)) continue;
       if (!(playerId in snapshot)) {
         snapshot[playerId] = wins;
       }
     }
     return snapshot;
+  }
+
+  /**
+   * Accumulates per-round placement points into this room's server-authoritative
+   * cumulative `eventLeaderboard`:
+   * - points = max(1, N - rank + 1) for N active participants in `standings`
+   * - tied players sharing `rank` earn identical points
+   * - excludes spectating host whenever `hostSpectates === true`
+   */
+  recordEventRoundResults({
+    standings = [],
+    winnerPlayerId = null,
+    isTie = false,
+  } = {}) {
+    const eligibleStandings = (
+      Array.isArray(standings) ? standings : []
+    ).filter(
+      (entry) => entry?.playerId && !this.isSpectatingHost(entry.playerId),
+    );
+    if (eligibleStandings.length === 0) {
+      return this.getEventLeaderboardSnapshot();
+    }
+
+    // Reset last-round deltas for players who did not participate in this round
+    for (const existing of this.eventLeaderboardMap.values()) {
+      existing.lastRoundPoints = 0;
+      existing.lastRank = null;
+    }
+
+    const total = eligibleStandings.length;
+    eligibleStandings.forEach((entry, idx) => {
+      const rank =
+        typeof entry.rank === "number" && entry.rank >= 1
+          ? entry.rank
+          : idx + 1;
+      const earned = Math.max(1, total - rank + 1);
+      const prev = this.eventLeaderboardMap.get(entry.playerId);
+      const roomPlayer = this.getPlayer(entry.playerId);
+      const wonRound =
+        !isTie && Boolean(winnerPlayerId && entry.playerId === winnerPlayerId);
+      const sessionWins =
+        typeof entry.sessionWins === "number"
+          ? entry.sessionWins
+          : typeof this.sessionScores[entry.playerId] === "number"
+            ? this.sessionScores[entry.playerId]
+            : (prev?.sessionWins ?? 0) + (wonRound ? 1 : 0);
+
+      this.eventLeaderboardMap.set(entry.playerId, {
+        playerId: entry.playerId,
+        username:
+          roomPlayer?.username || entry.username || prev?.username || "Player",
+        totalPoints: (prev?.totalPoints ?? 0) + earned,
+        sessionWins,
+        roundsPlayed: (prev?.roundsPlayed ?? 0) + 1,
+        lastRoundPoints: earned,
+        lastRank: rank,
+        connected: roomPlayer
+          ? roomPlayer.connected
+          : Boolean(entry.connected ?? false),
+      });
+    });
+
+    return this.getEventLeaderboardSnapshot();
+  }
+
+  /**
+   * Returns a sorted, competition-ranked snapshot of the cumulative `eventLeaderboard`.
+   * Sorts by totalPoints desc -> sessionWins desc -> roundsPlayed desc -> username asc.
+   * Players tied on both totalPoints and sessionWins share the same `rank` (1, 1, 3).
+   */
+  getEventLeaderboardSnapshot() {
+    if (this.eventLeaderboardMap.size === 0) return [];
+
+    const entries = [];
+    for (const entry of this.eventLeaderboardMap.values()) {
+      if (this.isSpectatingHost(entry.playerId)) continue;
+      const roomPlayer = this.getPlayer(entry.playerId);
+      entries.push({
+        playerId: entry.playerId,
+        username: roomPlayer?.username || entry.username || "Player",
+        totalPoints: entry.totalPoints ?? 0,
+        sessionWins:
+          roomPlayer?.sessionWins ??
+          this.sessionScores[entry.playerId] ??
+          entry.sessionWins ??
+          0,
+        roundsPlayed: entry.roundsPlayed ?? 0,
+        lastRoundPoints: entry.lastRoundPoints ?? 0,
+        lastRank: typeof entry.lastRank === "number" ? entry.lastRank : null,
+        connected: Boolean(roomPlayer && roomPlayer.connected),
+      });
+    }
+
+    const sorted = entries.sort(
+      (a, b) =>
+        b.totalPoints - a.totalPoints ||
+        b.sessionWins - a.sessionWins ||
+        b.roundsPlayed - a.roundsPlayed ||
+        String(a.username || "").localeCompare(String(b.username || "")),
+    );
+
+    let rank = 1;
+    return sorted.map((entry, idx) => {
+      if (idx > 0) {
+        const prev = sorted[idx - 1];
+        if (
+          entry.totalPoints !== prev.totalPoints ||
+          entry.sessionWins !== prev.sessionWins
+        ) {
+          rank = idx + 1;
+        }
+      }
+      return { ...entry, rank };
+    });
   }
 
   /**
@@ -361,8 +589,10 @@ class Room {
             ? [...this.timeTrialState.playerOrder]
             : [],
       hostPlayerId: this.hostPlayerId,
+      hostSpectates: this.hostSpectates,
       matchesPlayed: this.matchesPlayed,
       sessionScores: this.getSessionScoresSnapshot(),
+      eventLeaderboard: this.getEventLeaderboardSnapshot(),
       winnerPlayerId: this.winnerPlayerId,
       players: Object.values(this.players).map((player) => {
         const base = player.toPublicState();
@@ -426,6 +656,7 @@ class Room {
       this.inactivityTimerId = null;
     }
     this._inactivityConfig = null;
+    this.eventLeaderboardMap.clear();
     for (const player of Object.values(this.players)) {
       player.clearDisconnectTimer();
     }
@@ -434,8 +665,10 @@ class Room {
 
 Room.normalizeMode = normalizeMode;
 Room.DEFAULT_MAX_PLAYERS = DEFAULT_MAX_PLAYERS;
+Room.CLASSROOM_MAX_PLAYERS = CLASSROOM_MAX_PLAYERS;
 Room.ALLOWED_DURATION_SECONDS = Array.from(ALLOWED_DURATION_SECONDS);
 Room.sanitizeDurationSeconds = sanitizeDurationSeconds;
+Room.getAllowedModesForPlayerCount = getAllowedModesForPlayerCount;
 Room.isModeAllowedForPlayerCount = isModeAllowedForPlayerCount;
 
 module.exports = Room;
